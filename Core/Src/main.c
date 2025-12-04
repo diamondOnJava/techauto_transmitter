@@ -63,6 +63,10 @@
 #define DEBUG_PRINTF(fmt, ...)
 #endif
 
+// Правильный расчёт для 10 секунд с DIV16:
+// period = (timeout_ms * 32768) / (1000 * 16) = (10000 * 32768) / 16000 ≈ 20480
+#define RTC_WAKEUP_PERIOD_10S 20480
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -120,6 +124,8 @@ LoRa lora_module;
 DeviceConfig device_config;
 DeviceState current_state;
 size_t packet_size = 0;
+int wakeup_flag = 0;
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -199,7 +205,6 @@ Node *configure_node(uint8_t rank, uint8_t network_id, size_t buffer_size)
 
   return transmitter;
 }
-
 
 int push_to_packet(Node *transmitter, uint8_t rank, char *buffer)
 {
@@ -584,11 +589,25 @@ void sync_time_with_receiver(uint16_t sync_wait_timeout)
 
 void RTC_Init(uint16_t timeout_ms)
 {
-  HAL_NVIC_SetPriority(RTC_TAMP_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(RTC_TAMP_IRQn);
-  if (HAL_RTCEx_SetWakeUpTimer_IT(&hrtc, timeout_ms, RTC_WAKEUPCLOCK_RTCCLK_DIV16) != HAL_OK)
+  HAL_PWR_EnableBkUpAccess();
+
+  // Отключаем WakeUp перед переинициализацией
+  HAL_RTCEx_DeactivateWakeUpTimer(&hrtc);
+  HAL_Delay(10);
+
+  // Очищаем флаги пробуждения
+  __HAL_PWR_CLEAR_FLAG(PWR_FLAG_WUF);
+  __HAL_RTC_CLEAR_FLAG(&hrtc, RTC_FLAG_WUTF);
+
+  // Вычисляем период для WakeUp (период = timeout_ms * 32768 / (1000 * 16))
+  uint16_t period = timeout_ms * 2048 / 1000;
+  if (HAL_RTCEx_SetWakeUpTimer_IT(&hrtc, period, RTC_WAKEUPCLOCK_RTCCLK_DIV16) != HAL_OK)
   {
-    DEBUG_MSG("RTC can't set wakeup timer! \r\n");
+    DEBUG_MSG("RTC WakeUp setup failed\r\n");
+  }
+  else
+  {
+    DEBUG_PRINTF("RTC WakeUp set to %u ms (period=%u)\r\n", timeout_ms, period);
   }
 }
 
@@ -596,8 +615,9 @@ void RTC_Stop()
 {
   if (HAL_RTCEx_DeactivateWakeUpTimer(&hrtc) != HAL_OK)
   {
-    DEBUG_MSG("RTC can't deactivate wakeup timer! \r\n");
+    DEBUG_MSG("RTC deactivate failed\r\n");
   }
+  __HAL_RTC_CLEAR_FLAG(&hrtc, RTC_FLAG_WUTF);
 }
 
 void TIM16_Init(uint16_t timeout_ms)
@@ -658,11 +678,11 @@ void Alarm_Init(uint8_t hours, uint8_t minutes)
   sAlarm.AlarmDateWeekDaySel = RTC_ALARMDATEWEEKDAYSEL_DATE;
   sAlarm.AlarmDateWeekDay = 1;
   sAlarm.Alarm = RTC_ALARM_A;
-  
+
   // Отключаем предыдущий alarm перед установкой нового
   HAL_RTC_DeactivateAlarm(&hrtc, RTC_ALARM_A);
   HAL_Delay(10);
-  
+
   if (HAL_RTC_SetAlarm_IT(&hrtc, &sAlarm, RTC_FORMAT_BIN) != HAL_OK)
   {
     Error_Handler();
@@ -684,8 +704,10 @@ void MX_GPIO_DeInit()
 
 void enter_to_sleep()
 {
-  DEBUG_MSG("Sleep\r\n");
+  DEBUG_MSG("MCU entering SLEEP mode\r\n");
+  HAL_Delay(50); // Даём время на отправку по UART
 
+  // Отключаем периферию
   HAL_I2C_DeInit(&hi2c1);
   HAL_SPI_DeInit(&hspi1);
   HAL_UART_DeInit(&huart2);
@@ -697,14 +719,21 @@ void enter_to_sleep()
 
   __HAL_RCC_PWR_CLK_ENABLE();
 
+  // Очищаем флаги перед входом в сон
   __HAL_PWR_CLEAR_FLAG(PWR_FLAG_WUF);
+  __HAL_RTC_CLEAR_FLAG(&hrtc, RTC_FLAG_WUTF);
+
+  // Разрешаем прерывания по WakeUp
+  __HAL_RTC_WAKEUPTIMER_ENABLE_IT(&hrtc, RTC_IT_WUT);
 
   HAL_SuspendTick();
 
-  HAL_PWR_EnterSLEEPMode(PWR_LOWPOWERREGULATOR_ON, PWR_SLEEPENTRY_WFI);
+  // Режим SLEEP (не STOP, чтобы RTC работал без проблем)
+  HAL_PWR_EnterSTOPMode(PWR_LOWPOWERREGULATOR_ON, PWR_SLEEPENTRY_WFI);
 
-  SystemClock_Config();
+  // После пробуждения
   HAL_ResumeTick();
+  SystemClock_Config();
 
   __HAL_RCC_SPI1_CLK_ENABLE();
   __HAL_RCC_USART2_CLK_ENABLE();
@@ -745,57 +774,29 @@ void check_spi_config()
 
 void HAL_RTCEx_WakeUpTimerEventCallback(RTC_HandleTypeDef *hrtc)
 {
+  wakeup_flag = 1;
   if (current_state == STATE_WAIT_CONFIGURATION)
   {
-    // DEBUG
-    DEBUG_MSG("RTC wake up triggered: exiting configuration wait state \r\n");
-
-    // Проверям сообщение от приемника
-    uint8_t rx_buffer[RX_BUFFER_MAX_LENGTH];
-    int packet_size = LoRa_receive(&lora_module, &rx_buffer, RX_BUFFER_MAX_LENGTH);
-    if (packet_size == TIME_BUFFER_LENGTH)
-    {
-      // Debug message
-      DEBUG_MSG("Received synchro time during configuration: \r\n");
-      HAL_UART_Transmit(&huart2, rx_buffer, sizeof(rx_buffer), 100);
-
-      Alarm_Init(rx_buffer[0], rx_buffer[1]);
-      current_state = STATE_MEASUREMENT;
-    }
-    else
-    {
-      DEBUG_MSG("No synchro time received during configuration, keep sleep and waiting \r\n");
-      current_state = STATE_WAIT_CONFIGURATION;
-    }
+    current_state = STATE_WAIT_CONFIGURATION;
   }
   else
   {
+    // Для других состояний просто переходим в измерение
     current_state = STATE_MEASUREMENT;
-  }
-}
-
-/* Обработчики прерываний по таймеру (ожидание приема/отправки) */
-
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
-{
-  if (htim->Instance == TIM16)
-  {
-    current_state = STATE_RECEIVE_TIMEOUT;
   }
 }
 
 void HAL_RTC_AlarmAEventCallback(RTC_HandleTypeDef *hrtc)
 {
-  DEBUG_MSG("Wake up from Alarm: start retranslation\r\n");
   current_state = STATE_WAIT_DATA;
 }
 
 /* USER CODE END 0 */
 
 /**
- * @brief  The application entry point.
- * @retval int
- */
+  * @brief  The application entry point.
+  * @retval int
+  */
 int main(void)
 {
 
@@ -850,7 +851,7 @@ int main(void)
   device_config.sync_wait_timeout = 30000; // 30 sec
   device_config.default_alarm_hours = 0;
   device_config.default_alarm_minutes = 1;
-  device_config.wakeup_timeout = 20428; // 10 sec
+  device_config.wakeup_timeout = 10000; // 10 sec
 
   this_transmitter = configure_node(device_config.rank, device_config.network_id, device_config.buffer_size);
 
@@ -862,6 +863,9 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    /* USER CODE END WHILE */
+
+    /* USER CODE BEGIN 3 */
     switch (current_state)
     {
     case STATE_MEASUREMENT:
@@ -874,6 +878,7 @@ int main(void)
       RTC_Init(device_config.wakeup_timeout);
       enter_to_sleep();
       RTC_Stop();
+      // current_state установлено в HAL_RTCEx_WakeUpTimerEventCallback
       break;
     case STATE_TRANSMIT:
       transmit_data(this_transmitter);
@@ -888,52 +893,70 @@ int main(void)
       current_state = STATE_WAIT_SYNC;
       break;
     case STATE_WAIT_SYNC:
-    	// Механизм переписать!!!
       sync_time_with_receiver(device_config.sync_wait_timeout);
       current_state = STATE_MEASUREMENT;
       break;
     case STATE_WAIT_CONFIGURATION:
-      LoRa_startReceiving(&lora_module);
-      DEBUG_MSG("Wait config\r\n");
+      if (wakeup_flag)
+      {
+        wakeup_flag = 0;
+        DEBUG_MSG("Wakeup! Checking for config...\r\n");
+        LoRa_startReceiving(&lora_module);
+        HAL_Delay(50);
 
-      RTC_Init(device_config.wakeup_timeout);
-      enter_to_sleep();
-      RTC_Stop();
-      // После пробуждения current_state уже установлено в callback
+        uint8_t rx_buffer[RX_BUFFER_MAX_LENGTH];
+        int packet_size = LoRa_receive(&lora_module, rx_buffer, RX_BUFFER_MAX_LENGTH);
+        if (packet_size != 0) {
+        	DEBUG_MSG("Received packet: \r\n");
+        	HAL_UART_Transmit(&huart2, rx_buffer, packet_size, 100);
+        }
+
+        /*if (packet_size == TIME_BUFFER_LENGTH)
+        {
+          DEBUG_MSG("Config: received sync time\r\n");
+          HAL_UART_Transmit(&huart2, rx_buffer, TIME_BUFFER_LENGTH, 100);
+
+          Alarm_Init(rx_buffer[0], rx_buffer[1]);
+          current_state = STATE_MEASUREMENT;
+        }
+        else
+        {
+          DEBUG_MSG("Config: no sync, sleep again\r\n");
+          RTC_Init(device_config.wakeup_timeout);
+          enter_to_sleep();
+          RTC_Stop();
+        }*/
+      }
       break;
     default:
       current_state = STATE_SLEEP;
     }
-
-    /* USER CODE END WHILE */
-
-    /* USER CODE BEGIN 3 */
-  }
   /* USER CODE END 3 */
+}
 }
 
 /**
- * @brief System Clock Configuration
- * @retval None
- */
+  * @brief System Clock Configuration
+  * @retval None
+  */
 void SystemClock_Config(void)
 {
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
   /** Configure the main internal regulator output voltage
-   */
+  */
   HAL_PWREx_ControlVoltageScaling(PWR_REGULATOR_VOLTAGE_SCALE1);
 
   /** Configure LSE Drive Capability
-   */
+  */
   HAL_PWR_EnableBkUpAccess();
   __HAL_RCC_LSEDRIVE_CONFIG(RCC_LSEDRIVE_LOW);
 
   /** Initializes the RCC Oscillators according to the specified parameters
-   * in the RCC_OscInitTypeDef structure.
-   */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI | RCC_OSCILLATORTYPE_LSE;
+  * in the RCC_OscInitTypeDef structure.
+  */
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI|RCC_OSCILLATORTYPE_LSE;
   RCC_OscInitStruct.LSEState = RCC_LSE_ON;
   RCC_OscInitStruct.HSIState = RCC_HSI_ON;
   RCC_OscInitStruct.HSIDiv = RCC_HSI_DIV1;
@@ -951,8 +974,9 @@ void SystemClock_Config(void)
   }
 
   /** Initializes the CPU, AHB and APB buses clocks
-   */
-  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1;
+  */
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                              |RCC_CLOCKTYPE_PCLK1;
   RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
   RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV4;
   RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
@@ -964,10 +988,10 @@ void SystemClock_Config(void)
 }
 
 /**
- * @brief I2C1 Initialization Function
- * @param None
- * @retval None
- */
+  * @brief I2C1 Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_I2C1_Init(void)
 {
 
@@ -993,14 +1017,14 @@ static void MX_I2C1_Init(void)
   }
 
   /** Configure Analogue filter
-   */
+  */
   if (HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE) != HAL_OK)
   {
     Error_Handler();
   }
 
   /** Configure Digital filter
-   */
+  */
   if (HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0) != HAL_OK)
   {
     Error_Handler();
@@ -1008,28 +1032,38 @@ static void MX_I2C1_Init(void)
   /* USER CODE BEGIN I2C1_Init 2 */
 
   /* USER CODE END I2C1_Init 2 */
+
 }
 
 /**
- * @brief RTC Initialization Function
- * @param None
- * @retval None
- */
+  * @brief RTC Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_RTC_Init(void)
 {
-  RTC_TimeTypeDef sTime = {0};
-  RTC_DateTypeDef sDate = {0};
 
   /* USER CODE BEGIN RTC_Init 0 */
 
   /* USER CODE END RTC_Init 0 */
 
+  RTC_TimeTypeDef sTime = {0};
+  RTC_DateTypeDef sDate = {0};
+  RTC_AlarmTypeDef sAlarm = {0};
+
   /* USER CODE BEGIN RTC_Init 1 */
 
+  RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_RTC;
+  PeriphClkInit.RTCClockSelection = RCC_RTCCLKSOURCE_LSI;
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
+  {
+    Error_Handler();
+  }
   /* USER CODE END RTC_Init 1 */
 
   /** Initialize RTC Only
-   */
+  */
   hrtc.Instance = RTC;
   hrtc.Init.HourFormat = RTC_HOURFORMAT_24;
   hrtc.Init.AsynchPrediv = 127;
@@ -1049,7 +1083,7 @@ static void MX_RTC_Init(void)
   /* USER CODE END Check_RTC_BKUP */
 
   /** Initialize RTC and set the Time and Date
-   */
+  */
   sTime.Hours = 0;
   sTime.Minutes = 0;
   sTime.Seconds = 0;
@@ -1070,16 +1104,41 @@ static void MX_RTC_Init(void)
     Error_Handler();
   }
 
+  /** Enable the Alarm A
+  */
+  /*sAlarm.AlarmTime.Hours = 0;
+  sAlarm.AlarmTime.Minutes = 1;
+  sAlarm.AlarmTime.Seconds = 0;
+  sAlarm.AlarmTime.SubSeconds = 0;
+  sAlarm.AlarmTime.DayLightSaving = RTC_DAYLIGHTSAVING_NONE;
+  sAlarm.AlarmTime.StoreOperation = RTC_STOREOPERATION_RESET;
+  sAlarm.AlarmMask = RTC_ALARMMASK_NONE;
+  sAlarm.AlarmSubSecondMask = RTC_ALARMSUBSECONDMASK_ALL;
+  sAlarm.AlarmDateWeekDaySel = RTC_ALARMDATEWEEKDAYSEL_DATE;
+  sAlarm.AlarmDateWeekDay = 1;
+  sAlarm.Alarm = RTC_ALARM_A;
+  if (HAL_RTC_SetAlarm_IT(&hrtc, &sAlarm, RTC_FORMAT_BIN) != HAL_OK)
+  {
+    Error_Handler();
+  }*/
+
+  /** Enable the WakeUp
+  */
+  /*if (HAL_RTCEx_SetWakeUpTimer_IT(&hrtc, 20428, RTC_WAKEUPCLOCK_RTCCLK_DIV16) != HAL_OK)
+  {
+    Error_Handler();
+  }*/
   /* USER CODE BEGIN RTC_Init 2 */
 
   /* USER CODE END RTC_Init 2 */
+
 }
 
 /**
- * @brief SPI1 Initialization Function
- * @param None
- * @retval None
- */
+  * @brief SPI1 Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_SPI1_Init(void)
 {
 
@@ -1114,13 +1173,14 @@ static void MX_SPI1_Init(void)
   HAL_NVIC_SetPriority(EXTI0_1_IRQn, 1, 0); // Приоритет 1 (ниже RTC)
   HAL_NVIC_EnableIRQ(EXTI0_1_IRQn);
   /* USER CODE END SPI1_Init 2 */
+
 }
 
 /**
- * @brief TIM16 Initialization Function
- * @param None
- * @retval None
- */
+  * @brief TIM16 Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_TIM16_Init(void)
 {
 
@@ -1145,13 +1205,14 @@ static void MX_TIM16_Init(void)
   /* USER CODE BEGIN TIM16_Init 2 */
 
   /* USER CODE END TIM16_Init 2 */
+
 }
 
 /**
- * @brief USART2 Initialization Function
- * @param None
- * @retval None
- */
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_USART2_UART_Init(void)
 {
 
@@ -1180,13 +1241,14 @@ static void MX_USART2_UART_Init(void)
   /* USER CODE BEGIN USART2_Init 2 */
 
   /* USER CODE END USART2_Init 2 */
+
 }
 
 /**
- * @brief GPIO Initialization Function
- * @param None
- * @retval None
- */
+  * @brief GPIO Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_GPIO_Init(void)
 {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
@@ -1201,7 +1263,7 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, RST_Pin | NSS_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOB, RST_Pin|NSS_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_RESET);
@@ -1219,7 +1281,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(DIO0_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pins : RST_Pin NSS_Pin */
-  GPIO_InitStruct.Pin = RST_Pin | NSS_Pin;
+  GPIO_InitStruct.Pin = RST_Pin|NSS_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
@@ -1246,9 +1308,9 @@ static void MX_GPIO_Init(void)
 /* USER CODE END 4 */
 
 /**
- * @brief  This function is executed in case of error occurrence.
- * @retval None
- */
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
@@ -1263,12 +1325,12 @@ void Error_Handler(void)
 }
 #ifdef USE_FULL_ASSERT
 /**
- * @brief  Reports the name of the source file and the source line number
- *         where the assert_param error has occurred.
- * @param  file: pointer to the source file name
- * @param  line: assert_param error line source number
- * @retval None
- */
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
 void assert_failed(uint8_t *file, uint32_t line)
 {
   /* USER CODE BEGIN 6 */
