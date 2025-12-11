@@ -1,0 +1,11 @@
+../Core/Src/sx1278.c:34:20:cs_low	8	static
+../Core/Src/sx1278.c:37:20:cs_high	8	static
+../Core/Src/sx1278.c:41:9:sx1278_read_reg	32	static
+../Core/Src/sx1278.c:55:19:sx1278_write_reg	24	static
+../Core/Src/sx1278.c:67:19:sx1278_reset	8	static
+../Core/Src/sx1278.c:77:19:sx1278_set_mode	8	static
+../Core/Src/sx1278.c:84:19:sx1278_init	8	static
+../Core/Src/sx1278.c:120:19:sx1278_start_rx_continuous	8	static
+../Core/Src/sx1278.c:129:19:sx1278_transmit	40	static
+../Core/Src/sx1278.c:168:6:sx1278_register_rx_callback	0	static
+../Core/Src/sx1278.c:195:6:sx1278_handle_dio0_irq	288	static

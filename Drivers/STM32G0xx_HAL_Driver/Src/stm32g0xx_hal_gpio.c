@@ -522,12 +522,12 @@ __weak void HAL_GPIO_EXTI_Rising_Callback(uint16_t GPIO_Pin)
   */
 __weak void HAL_GPIO_EXTI_Falling_Callback(uint16_t GPIO_Pin)
 {
-  /* Prevent unused argument(s) compilation warning */
+   //Prevent unused argument(s) compilation warning
   UNUSED(GPIO_Pin);
 
-  /* NOTE: This function should not be modified, when the callback is needed,
-           the HAL_GPIO_EXTI_Falling_Callback could be implemented in the user file
-   */
+  // NOTE: This function should not be modified, when the callback is needed,
+    //       the HAL_GPIO_EXTI_Falling_Callback could be implemented in the user file
+
 }
 
 /**

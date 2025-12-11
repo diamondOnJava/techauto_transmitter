@@ -1,0 +1,748 @@
+/* USER CODE BEGIN Header */
+/**
+ ******************************************************************************
+ * @file           : main.c
+ * @brief          : Main program body
+ ******************************************************************************
+ * @attention
+ *
+ * Copyright (c) 2025 STMicroelectronics.
+ * All rights reserved.
+ *
+ * This software is licensed under terms that can be found in the LICENSE file
+ * in the root directory of this software component.
+ * If no LICENSE file comes with this software, it is provided AS-IS.
+ *
+ ******************************************************************************
+ */
+/* USER CODE END Header */
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "LoRa.h"
+/* USER CODE END Includes */
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN PTD */
+/* USER CODE END PTD */
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN PD */
+#define RX_BUFFER_MAX_LENGTH 128
+#define WAIT_TIMEOUT_MS_PER_RANK 5000 // Таймаут ожидания на один ранг
+#define MAX_RANK_IN_SUBNET 10
+#define LED_Pin GPIO_PIN_5
+#define LED_GPIO_Port GPIOA
+#define RECEIVER_RANK 127U
+#define NETWORK_ID 1U
+
+#define DEBUG_ENABLED 1 // Установить на 1 для включения отладки
+#if DEBUG_ENABLED
+#define DEBUG_MSG(msg)                                              \
+  do                                                                \
+  {                                                                 \
+    HAL_UART_Transmit(&huart2, (uint8_t *)(msg), strlen(msg), 100); \
+  } while (0)
+#define DEBUG_PRINTF(fmt, ...)                                    \
+  do                                                              \
+  {                                                               \
+    char buf[128];                                                 \
+    snprintf(buf, sizeof(buf), fmt, ##__VA_ARGS__);               \
+    HAL_UART_Transmit(&huart2, (uint8_t *)buf, strlen(buf), 100); \
+  } while (0)
+#else
+#define DEBUG_MSG(msg)
+#define DEBUG_PRINTF(fmt, ...)
+#endif
+
+// Протокол сообщений (должен совпадать с передатчиком)
+#define MSG_TYPE_DATA 1U
+#define MSG_TYPE_SYNC 5U
+#define MSG_HEADER_SIZE 3 // type, network_id, rank
+#define MSG_SYNC_PAYLOAD_SIZE 2 // hours, minutes
+
+/* USER CODE END PD */
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN PM */
+/* USER CODE END PM */
+/* Private variables ---------------------------------------------------------*/
+RTC_HandleTypeDef hrtc;
+SPI_HandleTypeDef hspi1;
+TIM_HandleTypeDef htim16;
+UART_HandleTypeDef huart2; // Для отладки и RS-485 (если UART2 используется для RS-485)
+/* USER CODE BEGIN PV */
+typedef enum
+{
+  STATE_SLEEP = 0,      // Сон до следующего цикла
+  STATE_START_CMD,      // Отправка запроса на получение данных от ретрансляторов (синхронизация)
+  STATE_WAIT_DATA,      // Ожидание данных от всех узлов в подсети
+  STATE_RECEIVE_TIMEOUT // Таймаут приема (не используется как состояние, но как результат)
+} DeviceState;
+
+LoRa loRa_module;
+DeviceState current_state;
+uint8_t default_alarm_hours = 0;   // Пример времени синхронизации
+uint8_t default_alarm_minutes = 1; // Пример времени синхронизации
+uint32_t collection_period_ms = 12 * 3600 * 1000; // Пример: цикл каждые 12 часов (43200000 ms)
+
+// Буфер для сбора данных от одной подсети
+char collected_data_buffer[RX_BUFFER_MAX_LENGTH];
+size_t collected_data_size = 0;
+
+/* USER CODE END PV */
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_RTC_Init(void);
+static void MX_SPI1_Init(void);
+static void MX_TIM16_Init(void);
+static void MX_USART2_UART_Init(void);
+/* USER CODE BEGIN PFP */
+void check_spi_config(void);
+void send_sync_cmd(uint8_t hours, uint8_t minutes);
+void receive_data(uint16_t timeout_ms);
+void reset_lora(void);
+void Alarm_Init(uint8_t hours, uint8_t minutes);
+void TIM16_Init(uint16_t timeout_ms);
+void TIM16_Start(void);
+void TIM16_Stop(void);
+void parse_and_send_to_rs485(const uint8_t *buffer, size_t len, uint8_t network_id);
+/* USER CODE END PFP */
+/* Private user code ---------------------------------------------------------*/
+/* USER CODE BEGIN 0 */
+void check_spi_config(void)
+{
+  if ((hspi1.Instance->CR1 & SPI_CR1_SPE) == 0)
+  {
+    MX_SPI1_Init();
+  }
+}
+
+void send_sync_cmd(uint8_t hours, uint8_t minutes)
+{
+  DEBUG_PRINTF("Sending SYNC command: %02d:%02d\r\n", hours, minutes);
+  uint8_t sync_packet[5];
+  sync_packet[0] = MSG_TYPE_SYNC;
+  sync_packet[1] = NETWORK_ID; // network_id
+  sync_packet[2] = RECEIVER_RANK; // rank
+  sync_packet[3] = hours;
+  sync_packet[4] = minutes;
+
+  LoRa_transmit(&loRa_module, sync_packet, sizeof(sync_packet), 100);
+  HAL_Delay(20); // Задержка перед установкой будильника
+  Alarm_Init(hours, minutes); // Устанавливаем будильник на следующий цикл
+  current_state = STATE_SLEEP; // Переходим в сон до следующего цикла
+}
+
+void receive_data(uint16_t timeout_ms)
+{
+  DEBUG_PRINTF("Starting data collection, timeout: %d ms\r\n", timeout_ms);
+
+  TIM16_Init(timeout_ms);
+  TIM16_Start();
+  LoRa_startReceiving(&loRa_module);
+
+  collected_data_size = 0; // Очищаем буфер сбора
+  memset(collected_data_buffer, 0, sizeof(collected_data_buffer));
+
+  uint8_t temp_buffer[RX_BUFFER_MAX_LENGTH];
+  int packet_size;
+
+  while (current_state == STATE_WAIT_DATA)
+  {
+    packet_size = LoRa_receive(&loRa_module, temp_buffer, sizeof(temp_buffer));
+    if (packet_size > 0)
+    {
+      // Проверяем тип пакета
+      if (temp_buffer[0] == MSG_TYPE_DATA) {
+          DEBUG_MSG("Received DATA packet.\r\n");
+          // Добавляем в буфер сбора (упрощённо, не проверяем переполнение)
+          if (collected_data_size + packet_size < sizeof(collected_data_buffer)) {
+              memcpy(collected_data_buffer + collected_data_size, temp_buffer, packet_size);
+              collected_data_size += packet_size;
+              // Добавим разделитель, если нужно
+              if (collected_data_size < sizeof(collected_data_buffer) - 1) {
+                  collected_data_buffer[collected_data_size++] = '\n';
+              }
+          } else {
+              DEBUG_MSG("Collected data buffer overflow!\r\n");
+          }
+      } else if (temp_buffer[0] == MSG_TYPE_SYNC) {
+          DEBUG_MSG("Received SYNC during data collection (unexpected).\r\n");
+          // SYNC во время ожидания данных - возможно, ошибка или новая синхронизация
+          // Обычно этого не должно происходить в этом состоянии
+          // Можно игнорировать или обработать как завершение
+          // Для простоты, игнорируем
+      } else {
+          DEBUG_MSG("Received unknown packet type during data collection.\r\n");
+      }
+      // Продолжаем ожидание
+      LoRa_startReceiving(&loRa_module);
+    }
+    HAL_Delay(20);
+  }
+
+  // Проверяем, был ли таймаут
+  if (current_state == STATE_RECEIVE_TIMEOUT)
+  {
+    DEBUG_MSG("Data collection timeout occurred.\r\n");
+  }
+
+  TIM16_Stop();
+
+  // После сбора данных, отправляем их по RS-485
+  if (collected_data_size > 0) {
+      DEBUG_PRINTF("Collected %u bytes of data, sending to RS-485.\r\n", collected_data_size);
+      parse_and_send_to_rs485((uint8_t*)collected_data_buffer, collected_data_size, 0); // network_id пока не используется в отправке
+  } else {
+      DEBUG_MSG("No data collected.\r\n");
+  }
+
+  // Переходим к отправке синхронизации
+  current_state = STATE_START_CMD;
+}
+
+void parse_and_send_to_rs485(const uint8_t *buffer, size_t len, uint8_t network_id) {
+    // В реальном коде здесь должна быть реализация парсинга буфера
+    // и отправки данных по интерфейсу RS-485.
+    // Для примера, просто отправим содержимое буфера по UART2 (отладка).
+    DEBUG_MSG("--- START RS-485 SEND ---\r\n");
+    HAL_UART_Transmit(&huart2, (uint8_t *)buffer, len, 1000); // Длительный таймаут для передачи
+    DEBUG_MSG("\r\n--- END RS-485 SEND ---\r\n");
+
+    // Пример парсинга (упрощённый):
+    // char *token = strtok((char*)buffer, "\n");
+    // while (token != NULL) {
+    //     // Обработать token (например, N1D1V1.234E0)
+    //     // Отправить по RS-485
+    //     token = strtok(NULL, "\n");
+    // }
+}
+
+void reset_lora(void)
+{
+  HAL_GPIO_WritePin(loRa_module.reset_port, loRa_module.reset_pin, GPIO_PIN_RESET);
+  HAL_Delay(100);
+  HAL_GPIO_WritePin(loRa_module.reset_port, loRa_module.reset_pin, GPIO_PIN_SET);
+  HAL_Delay(100);
+}
+
+void enter_to_sleep()
+{
+  DEBUG_MSG("MCU entering SLEEP mode\r\n");
+  HAL_Delay(50); // Даём время на отправку по UART
+  __HAL_RCC_PWR_CLK_ENABLE();
+
+  // Очищаем флаги перед входом в сон
+  __HAL_PWR_CLEAR_FLAG(PWR_FLAG_WUF);
+  __HAL_RTC_CLEAR_FLAG(&hrtc, RTC_FLAG_WUTF);
+
+  // Режим SLEEP (не STOP, чтобы RTC работал без проблем)
+  HAL_SuspendTick();
+  HAL_PWR_EnterSLEEPMode(PWR_LOWPOWERREGULATOR_ON, PWR_SLEEPENTRY_WFI);
+  HAL_ResumeTick();
+
+  // После пробуждения
+  SystemClock_Config();
+
+  reset_lora();
+  uint16_t lora_status = LoRa_init(&loRa_module);
+  if (lora_status != 200)
+  {
+    DEBUG_MSG("LoRa init failed after sleep\r\n");
+  }
+  DEBUG_MSG("MCU woke up from SLEEP mode\r\n");
+}
+
+void Alarm_Init(uint8_t hours, uint8_t minutes)
+{
+  RTC_TimeTypeDef sTime = {0};
+  RTC_DateTypeDef sDate = {0};
+  RTC_AlarmTypeDef sAlarm = {0};
+
+  // Устанавливаем текущее время в 00:00:00 (или текущее, если доступно)
+  sTime.Hours = 0;
+  sTime.Minutes = 0;
+  sTime.Seconds = 0;
+  sTime.SubSeconds = 0;
+  sTime.DayLightSaving = RTC_DAYLIGHTSAVING_NONE;
+  sTime.StoreOperation = RTC_STOREOPERATION_RESET;
+  if (HAL_RTC_SetTime(&hrtc, &sTime, RTC_FORMAT_BIN) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  // Задаем будильник на следующий цикл
+  sAlarm.AlarmTime.Hours = hours;
+  sAlarm.AlarmTime.Minutes = minutes;
+  sAlarm.AlarmTime.Seconds = 0;
+  sAlarm.AlarmTime.SubSeconds = 0;
+  sAlarm.AlarmTime.DayLightSaving = RTC_DAYLIGHTSAVING_NONE;
+  sAlarm.AlarmTime.StoreOperation = RTC_STOREOPERATION_RESET;
+  sAlarm.AlarmMask = RTC_ALARMMASK_NONE;
+  sAlarm.AlarmSubSecondMask = RTC_ALARMSUBSECONDMASK_ALL;
+  sAlarm.AlarmDateWeekDaySel = RTC_ALARMDATEWEEKDAYSEL_DATE;
+  sAlarm.AlarmDateWeekDay = 1; // Используем дату
+  sAlarm.Alarm = RTC_ALARM_A;
+
+  HAL_RTC_DeactivateAlarm(&hrtc, RTC_ALARM_A);
+  HAL_Delay(10);
+  if (HAL_RTC_SetAlarm_IT(&hrtc, &sAlarm, RTC_FORMAT_BIN) != HAL_OK)
+  {
+    DEBUG_MSG("RTC can't set alarm! \r\n");
+  }
+  DEBUG_PRINTF("RTC Alarm set to %02d:%02d\r\n", hours, minutes);
+}
+
+void TIM16_Init(uint16_t timeout_ms)
+{
+  __HAL_TIM_CLEAR_IT(&htim16, TIM_IT_UPDATE);
+  htim16.Instance = TIM16; // Уже инициализирован
+  htim16.Init.Prescaler = 16000 - 1; // Установлен в MX_TIM16_Init
+  htim16.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim16.Init.Period = timeout_ms - 1; // Пример для 2ms per tick
+  htim16.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim16.Init.RepetitionCounter = 0;
+  htim16.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  HAL_NVIC_SetPriority(TIM16_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(TIM16_IRQn);
+  HAL_TIM_Base_Init(&htim16);
+}
+
+void TIM16_Start(void)
+{
+  HAL_TIM_Base_Start_IT(&htim16);
+}
+
+void TIM16_Stop(void)
+{
+  HAL_TIM_Base_Stop_IT(&htim16);
+}
+
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  if (htim->Instance == TIM16)
+  {
+    current_state = STATE_RECEIVE_TIMEOUT;
+  }
+}
+
+void HAL_RTC_AlarmAEventCallback(RTC_HandleTypeDef *hrtc)
+{
+  current_state = STATE_WAIT_DATA; // Пробуждение по будильнику -> сбор данных
+}
+
+/* USER CODE END 0 */
+
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
+int main(void)
+{
+  /* USER CODE BEGIN 1 */
+  /* USER CODE END 1 */
+
+  /* MCU Configuration--------------------------------------------------------*/
+  HAL_Init();
+  SystemClock_Config();
+
+  /* Initialize all configured peripherals */
+  MX_GPIO_Init();
+  MX_RTC_Init();
+  MX_SPI1_Init();
+  MX_TIM16_Init();
+  MX_USART2_UART_Init(); // Для отладки и RS-485
+
+  /* USER CODE BEGIN 2 */
+  loRa_module = newLoRa();
+  loRa_module.CS_port = NSS_GPIO_Port;
+  loRa_module.CS_pin = NSS_Pin;
+  loRa_module.reset_port = RST_GPIO_Port;
+  loRa_module.reset_pin = RST_Pin;
+  loRa_module.DIO0_port = DIO0_GPIO_Port;
+  loRa_module.DIO0_pin = DIO0_Pin;
+  loRa_module.hSPIx = &hspi1;
+
+  uint16_t lora_status = LoRa_init(&loRa_module);
+  if (lora_status != 200)
+  {
+    char err_msg[64];
+    int n = snprintf(err_msg, sizeof(err_msg), "LoRa failed. Error code: %d \r\n", lora_status);
+    if (n > 0) HAL_UART_Transmit(&huart2, (uint8_t *)err_msg, (uint16_t)strnlen(err_msg, sizeof(err_msg)), 100);
+  }
+  LoRa_startReceiving(&loRa_module);
+
+  // Инициализация: Установка будильника на первое время синхронизации
+  Alarm_Init(default_alarm_hours, default_alarm_minutes);
+  current_state = STATE_WAIT_DATA; // Начинаем с ожидания данных по будильнику
+
+  /* USER CODE END 2 */
+
+  /* Infinite loop */
+  while (1)
+  {
+    switch (current_state)
+    {
+    case STATE_SLEEP:
+      // Приёмник не использует сон так же, как передатчики, он ждёт по будильнику
+      // Можно использовать HAL_PWR_EnterSLEEPMode, но обычно просто ждём прерывания
+      DEBUG_MSG("Receiver in SLEEP state, waiting for alarm...\r\n");
+      enter_to_sleep();
+      break;
+
+    case STATE_START_CMD:
+      DEBUG_MSG("STATE_START_CMD: Sending SYNC to subnets...\r\n");
+      send_sync_cmd(default_alarm_hours, default_alarm_minutes);
+      break;
+
+    case STATE_WAIT_DATA:
+      DEBUG_MSG("STATE_WAIT_DATA: Collecting data from subnets...\r\n");
+      uint16_t total_wait_time_ms = MAX_RANK_IN_SUBNET * WAIT_TIMEOUT_MS_PER_RANK;
+      receive_data(total_wait_time_ms);
+      // receive_data изменяет состояние на STATE_START_CMD
+      break;
+
+    case STATE_RECEIVE_TIMEOUT:
+      // Обрабатывается внутри receive_data
+      DEBUG_MSG("STATE_RECEIVE_TIMEOUT handled.\r\n");
+      // Состояние уже изменено на STATE_START_CMD в receive_data
+      break;
+
+    default:
+      DEBUG_MSG("Unknown state in receiver, defaulting to STATE_START_CMD.\r\n");
+      current_state = STATE_START_CMD;
+    }
+  }
+}
+
+/**
+  * @brief System Clock Configuration
+  * @retval None
+  */
+void SystemClock_Config(void)
+{
+  // ... (остаётся как в оригинале, но КРИТИЧНО: настраиваем RTC на LSE)
+  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+  RCC_PeriphCLKInitTypeDef PeriphClkInit = {0}; // Добавлено
+
+  HAL_PWREx_ControlVoltageScaling(PWR_REGULATOR_VOLTAGE_SCALE1);
+  HAL_PWR_EnableBkUpAccess();
+  __HAL_RCC_LSEDRIVE_CONFIG(RCC_LSEDRIVE_LOW);
+
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI | RCC_OSCILLATORTYPE_LSE;
+  RCC_OscInitStruct.LSEState = RCC_LSE_ON; // КРИТИЧНО: LSE должен быть включён
+  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+  RCC_OscInitStruct.HSIDiv = RCC_HSI_DIV1;
+  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+  RCC_OscInitStruct.PLL.PLLM = RCC_PLLM_DIV1;
+  RCC_OscInitStruct.PLL.PLLN = 8;
+  RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
+  RCC_OscInitStruct.PLL.PLLQ = RCC_PLLQ_DIV2;
+  RCC_OscInitStruct.PLL.PLLR = RCC_PLLR_DIV2;
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+  RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV4;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  // КРИТИЧНО: Настройка RTC на LSE
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_RTC;
+  PeriphClkInit.RTCClockSelection = RCC_RTCCLKSOURCE_LSE; // Используем LSE
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
+  {
+    char msg[] = "ERROR: Failed to configure RTC clock source\r\n";
+    HAL_UART_Transmit(&huart2, (uint8_t*)msg, strlen(msg), 100);
+    Error_Handler();
+  }
+  char msg[] = "System clock configured with LSE\r\n";
+  HAL_UART_Transmit(&huart2, (uint8_t*)msg, strlen(msg), 100);
+}
+
+/* USER CODE END 0 */
+
+/**
+  * @brief RTC Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_RTC_Init(void)
+{
+
+  /* USER CODE BEGIN RTC_Init 0 */
+
+  /* USER CODE END RTC_Init 0 */
+
+  RTC_TimeTypeDef sTime = {0};
+  RTC_DateTypeDef sDate = {0};
+  RTC_AlarmTypeDef sAlarm = {0};
+
+  /* USER CODE BEGIN RTC_Init 1 */
+
+  /* USER CODE END RTC_Init 1 */
+
+  /** Initialize RTC Only
+  */
+  hrtc.Instance = RTC;
+  hrtc.Init.HourFormat = RTC_HOURFORMAT_24;
+  hrtc.Init.AsynchPrediv = 127;
+  hrtc.Init.SynchPrediv = 255;
+  hrtc.Init.OutPut = RTC_OUTPUT_DISABLE;
+  hrtc.Init.OutPutRemap = RTC_OUTPUT_REMAP_NONE;
+  hrtc.Init.OutPutPolarity = RTC_OUTPUT_POLARITY_HIGH;
+  hrtc.Init.OutPutType = RTC_OUTPUT_TYPE_OPENDRAIN;
+  hrtc.Init.OutPutPullUp = RTC_OUTPUT_PULLUP_NONE;
+  if (HAL_RTC_Init(&hrtc) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /* USER CODE BEGIN Check_RTC_BKUP */
+
+  /* USER CODE END Check_RTC_BKUP */
+
+  /** Initialize RTC and set the Time and Date
+  */
+  // sTime.Hours = 0;
+  // sTime.Minutes = 0;
+  // sTime.Seconds = 0;
+  // sTime.SubSeconds = 0;
+  // sTime.DayLightSaving = RTC_DAYLIGHTSAVING_NONE;
+  // sTime.StoreOperation = RTC_STOREOPERATION_RESET;
+  // if (HAL_RTC_SetTime(&hrtc, &sTime, RTC_FORMAT_BIN) != HAL_OK)
+  // {
+  //   Error_Handler();
+  // }
+
+  // sAlarm.AlarmTime.Minutes = 1;
+  // sAlarm.AlarmTime.Seconds = 0;
+  // sAlarm.AlarmTime.SubSeconds = 0;
+  // sAlarm.AlarmTime.DayLightSaving = RTC_DAYLIGHTSAVING_NONE;
+  // sAlarm.AlarmTime.StoreOperation = RTC_STOREOPERATION_RESET;
+  // sAlarm.AlarmMask = RTC_ALARMMASK_NONE;
+  // sAlarm.AlarmSubSecondMask = RTC_ALARMSUBSECONDMASK_ALL;
+  // sAlarm.AlarmDateWeekDaySel = RTC_ALARMDATEWEEKDAYSEL_DATE;
+  // sAlarm.AlarmDateWeekDay = 1;
+  // sAlarm.Alarm = RTC_ALARM_A;
+  // if (HAL_RTC_SetAlarm_IT(&hrtc, &sAlarm, RTC_FORMAT_BIN) != HAL_OK)
+  // {
+  //   Error_Handler();
+  // }
+  /* USER CODE BEGIN RTC_Init 2 */
+
+  /* USER CODE END RTC_Init 2 */
+
+}
+
+/**
+  * @brief SPI1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_SPI1_Init(void)
+{
+
+  /* USER CODE BEGIN SPI1_Init 0 */
+
+  /* USER CODE END SPI1_Init 0 */
+
+  /* USER CODE BEGIN SPI1_Init 1 */
+
+  /* USER CODE END SPI1_Init 1 */
+  /* SPI1 parameter configuration*/
+  hspi1.Instance = SPI1;
+  hspi1.Init.Mode = SPI_MODE_MASTER;
+  hspi1.Init.Direction = SPI_DIRECTION_2LINES;
+  hspi1.Init.DataSize = SPI_DATASIZE_8BIT;
+  hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
+  hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
+  hspi1.Init.NSS = SPI_NSS_SOFT;
+  hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_4;
+  hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
+  hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
+  hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+  hspi1.Init.CRCPolynomial = 7;
+  hspi1.Init.CRCLength = SPI_CRC_LENGTH_DATASIZE;
+  hspi1.Init.NSSPMode = SPI_NSS_PULSE_ENABLE;
+  if (HAL_SPI_Init(&hspi1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN SPI1_Init 2 */
+
+  /* USER CODE END SPI1_Init 2 */
+
+}
+
+/**
+  * @brief TIM16 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM16_Init(void)
+{
+
+  /* USER CODE BEGIN TIM16_Init 0 */
+
+  /* USER CODE END TIM16_Init 0 */
+
+  /* USER CODE BEGIN TIM16_Init 1 */
+
+  /* USER CODE END TIM16_Init 1 */
+  htim16.Instance = TIM16;
+  htim16.Init.Prescaler = 15999;
+  htim16.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim16.Init.Period = 4999;
+  htim16.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim16.Init.RepetitionCounter = 0;
+  htim16.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim16) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM16_Init 2 */
+
+  /* USER CODE END TIM16_Init 2 */
+
+}
+
+/**
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART2_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART2_Init 0 */
+
+  /* USER CODE END USART2_Init 0 */
+
+  /* USER CODE BEGIN USART2_Init 1 */
+
+  /* USER CODE END USART2_Init 1 */
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 115200;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart2.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart2.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  huart2.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART2_Init 2 */
+
+  /* USER CODE END USART2_Init 2 */
+
+}
+
+/**
+  * @brief GPIO Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_GPIO_Init(void)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+  /* USER CODE BEGIN MX_GPIO_Init_1 */
+
+  /* USER CODE END MX_GPIO_Init_1 */
+
+  /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_GPIOF_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOB, RST_Pin|NSS_Pin, GPIO_PIN_SET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin : T_NRST_Pin */
+  GPIO_InitStruct.Pin = T_NRST_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(T_NRST_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : DIO0_Pin */
+  GPIO_InitStruct.Pin = DIO0_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(DIO0_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : RST_Pin NSS_Pin */
+  GPIO_InitStruct.Pin = RST_Pin|NSS_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : LD3_Pin */
+  GPIO_InitStruct.Pin = LD3_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(LD3_GPIO_Port, &GPIO_InitStruct);
+
+  /* USER CODE BEGIN MX_GPIO_Init_2 */
+
+  /* USER CODE END MX_GPIO_Init_2 */
+}
+
+/* USER CODE BEGIN 4 */
+
+/* USER CODE END 4 */
+
+/**
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
+void Error_Handler(void)
+{
+  /* USER CODE BEGIN Error_Handler_Debug */
+  /* User can add his own implementation to report the HAL error return state */
+  __disable_irq();
+  char *err_msg = "Undefined error with peripherals! \r\n";
+  HAL_UART_Transmit(&huart2, (uint8_t *)err_msg, strlen(err_msg), 100);
+  while (1)
+  {
+  }
+  /* USER CODE END Error_Handler_Debug */
+}
+#ifdef USE_FULL_ASSERT
+/**
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
+void assert_failed(uint8_t *file, uint32_t line)
+{
+  /* USER CODE BEGIN 6 */
+  /* User can add his own implementation to report the file name and line number,
+     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
+  /* USER CODE END 6 */
+}
+#endif /* USE_FULL_ASSERT */

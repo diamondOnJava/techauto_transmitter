@@ -34,34 +34,34 @@ $(wildcard ../makefile.init) \
 $(wildcard ../makefile.targets) \
 
 
-BUILD_ARTIFACT_NAME := tranceiver
+BUILD_ARTIFACT_NAME := tranceiver_clone
 BUILD_ARTIFACT_EXTENSION := elf
 BUILD_ARTIFACT_PREFIX :=
 BUILD_ARTIFACT := $(BUILD_ARTIFACT_PREFIX)$(BUILD_ARTIFACT_NAME)$(if $(BUILD_ARTIFACT_EXTENSION),.$(BUILD_ARTIFACT_EXTENSION),)
 
 # Add inputs and outputs from these tool invocations to the build variables 
 EXECUTABLES += \
-tranceiver.elf \
+tranceiver_clone.elf \
 
 MAP_FILES += \
-tranceiver.map \
+tranceiver_clone.map \
 
 SIZE_OUTPUT += \
 default.size.stdout \
 
 OBJDUMP_LIST += \
-tranceiver.list \
+tranceiver_clone.list \
 
 
 # All Target
 all: main-build
 
 # Main-build Target
-main-build: tranceiver.elf secondary-outputs
+main-build: tranceiver_clone.elf secondary-outputs
 
 # Tool invocations
-tranceiver.elf tranceiver.map: $(OBJS) $(USER_OBJS) C:\STM32\tranceiver\STM32G031K8TX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
-	arm-none-eabi-gcc -o "tranceiver.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m0plus -T"C:\STM32\tranceiver\STM32G031K8TX_FLASH.ld" --specs=nosys.specs -Wl,-Map="tranceiver.map" -Wl,--gc-sections -static --specs=nano.specs -mfloat-abi=soft -mthumb -u _printf_float -u _scanf_float -Wl,--start-group -lc -lm -Wl,--end-group
+tranceiver_clone.elf tranceiver_clone.map: $(OBJS) $(USER_OBJS) C:\STM32\tranceiver_clone\STM32G031K8TX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
+	arm-none-eabi-gcc -o "tranceiver_clone.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m0plus -T"C:\STM32\tranceiver_clone\STM32G031K8TX_FLASH.ld" --specs=nosys.specs -Wl,-Map="tranceiver_clone.map" -Wl,--gc-sections -static --specs=nano.specs -mfloat-abi=soft -mthumb -u _printf_float -u _scanf_float -Wl,--start-group -lc -lm -Wl,--end-group
 	@echo 'Finished building target: $@'
 	@echo ' '
 
@@ -70,14 +70,14 @@ default.size.stdout: $(EXECUTABLES) makefile objects.list $(OPTIONAL_TOOL_DEPS)
 	@echo 'Finished building: $@'
 	@echo ' '
 
-tranceiver.list: $(EXECUTABLES) makefile objects.list $(OPTIONAL_TOOL_DEPS)
-	arm-none-eabi-objdump -h -S $(EXECUTABLES) > "tranceiver.list"
+tranceiver_clone.list: $(EXECUTABLES) makefile objects.list $(OPTIONAL_TOOL_DEPS)
+	arm-none-eabi-objdump -h -S $(EXECUTABLES) > "tranceiver_clone.list"
 	@echo 'Finished building: $@'
 	@echo ' '
 
 # Other Targets
 clean:
-	-$(RM) default.size.stdout tranceiver.elf tranceiver.list tranceiver.map
+	-$(RM) default.size.stdout tranceiver_clone.elf tranceiver_clone.list tranceiver_clone.map
 	-@echo ' '
 
 secondary-outputs: $(SIZE_OUTPUT) $(OBJDUMP_LIST)
