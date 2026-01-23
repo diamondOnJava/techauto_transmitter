@@ -33,6 +33,7 @@ HAL_StatusTypeDef sx1278_reset(SX1278_HandleTypeDef *dev);
 HAL_StatusTypeDef sx1278_set_mode(SX1278_HandleTypeDef *dev, uint8_t mode);
 HAL_StatusTypeDef sx1278_start_rx_continuous(SX1278_HandleTypeDef *dev);
 HAL_StatusTypeDef sx1278_transmit(SX1278_HandleTypeDef *dev, const uint8_t *buf, uint8_t len, uint32_t timeout);
+HAL_StatusTypeDef sx1278_setup_for_wakeup(SX1278_HandleTypeDef *dev);
 // Call from EXTI callback for DIO0 rising-edge to handle RxDone/TxDone
 void sx1278_handle_dio0_irq(SX1278_HandleTypeDef *dev);
 

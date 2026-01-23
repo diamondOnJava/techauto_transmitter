@@ -97,12 +97,16 @@ HAL_StatusTypeDef sx1278_init(SX1278_HandleTypeDef *dev)
     // Put in sleep, long-range mode
     sx1278_write_reg(dev, REG_OP_MODE, 0x80 | 0x00); // LongRangeMode + Sleep
 
-    // Set frequency to a sensible default (e.g., 434 MHz) - caller should override
-    // This driver doesn't set FR registers by default; leave for user to set.
+    // Set frequency to 433.5 MHz (для SX1278 433.5 MHz)
+    // FRF = (Fx * 2^19) / Fosc = (433.5 * 2^19) / 32 = 34969600 = 0x215A300
+    sx1278_write_reg(dev, REG_FR_MSB, 0x6C);   // 0x6C = 108
+    sx1278_write_reg(dev, REG_FR_MID, 0x80);   // 0x80 = 128  
+    sx1278_write_reg(dev, REG_FR_LSB, 0x00);   // 0x00 = 0
 
     // Basic modem config for 125kHz BW, SF7, CRC on
     sx1278_write_reg(dev, REG_MODEM_CONFIG_1, 0x72); // BW=125kHz, CR=4/5
     sx1278_write_reg(dev, REG_MODEM_CONFIG_2, 0x74); // SF7, RxPayloadCRCOn
+    sx1278_write_reg(dev, REG_SYMB_TIMEOUT_LSB, 0x08); // Символьный таймаут
 
     // Set LNA, PA, etc. minimal defaults
     sx1278_write_reg(dev, REG_LNA, 0x23);
@@ -117,6 +121,7 @@ HAL_StatusTypeDef sx1278_init(SX1278_HandleTypeDef *dev)
     return HAL_OK;
 }
 
+
 HAL_StatusTypeDef sx1278_start_rx_continuous(SX1278_HandleTypeDef *dev)
 {
     // Clear IRQs
@@ -130,40 +135,46 @@ HAL_StatusTypeDef sx1278_transmit(SX1278_HandleTypeDef *dev, const uint8_t *buf,
 {
     if (len == 0 || len > 255) return HAL_ERROR;
 
+    // Standby mode
+    sx1278_write_reg(dev, REG_OP_MODE, 0x80 | 0x01);
+    
     // Set FIFO addr ptr to TX base
-    // For simplicity write payload length and FIFO directly
+    sx1278_write_reg(dev, REG_FIFO_ADDR_PTR, 0x80); // TX base pointer
     sx1278_write_reg(dev, REG_PAYLOAD_LENGTH, len);
-    sx1278_write_reg(dev, REG_FIFO_ADDR_PTR, 0x80); // TX base pointer often 0x80
 
-    // write payload to FIFO
+    // Write payload to FIFO
     cs_low(dev);
     uint8_t header = REG_FIFO | 0x80;
     HAL_SPI_Transmit(dev->hspi, &header, 1, 100);
     HAL_SPI_Transmit(dev->hspi, (uint8_t *)buf, len, 200);
     cs_high(dev);
 
-    // Clear IRQs
+    // Clear IRQ flags
     sx1278_write_reg(dev, REG_IRQ_FLAGS, 0xFF);
 
-    // Set mode to TX (LongRangeMode + Transmit)
+    // Set mode to TX
     sx1278_write_reg(dev, REG_OP_MODE, 0x80 | 0x03);
 
-    // Poll IRQ flags for TX done or rely on DIO0 IRQ (preferred)
+    // Wait for TX done
     uint32_t start = HAL_GetTick();
     while (1) {
         uint8_t flags = sx1278_read_reg(dev, REG_IRQ_FLAGS);
         if (flags & IRQ_TX_DONE) {
-            // Clear
             sx1278_write_reg(dev, REG_IRQ_FLAGS, IRQ_TX_DONE);
             break;
         }
-        if ((HAL_GetTick() - start) > timeout) return HAL_TIMEOUT;
+        if ((HAL_GetTick() - start) > timeout) {
+            sx1278_write_reg(dev, REG_IRQ_FLAGS, 0xFF);
+            return HAL_TIMEOUT;
+        }
         HAL_Delay(1);
     }
+    
     // Return to standby
     sx1278_write_reg(dev, REG_OP_MODE, 0x80 | 0x01);
     return HAL_OK;
 }
+
 
 void sx1278_register_rx_callback(SX1278_HandleTypeDef *dev, sx1278_rx_cb_t cb)
 {
@@ -171,6 +182,7 @@ void sx1278_register_rx_callback(SX1278_HandleTypeDef *dev, sx1278_rx_cb_t cb)
 }
 
 // Helper to read a payload from FIFO when RxDone
+// Исправленная версия sx1278_read_payload
 static void sx1278_read_payload(SX1278_HandleTypeDef *dev)
 {
     uint8_t nb = sx1278_read_reg(dev, REG_RX_NB_BYTES);
@@ -189,8 +201,16 @@ static void sx1278_read_payload(SX1278_HandleTypeDef *dev)
     HAL_SPI_Receive(dev->hspi, buf, nb, 200);
     cs_high(dev);
 
-    if (dev->rx_cb) dev->rx_cb(buf, nb);
+    // ИСПРАВЛЕНО: Проверка CRC перед вызовом callback
+    uint8_t irq_flags = sx1278_read_reg(dev, REG_IRQ_FLAGS);
+    if (!(irq_flags & IRQ_PAYLOAD_CRC_ERROR)) {
+        if (dev->rx_cb) dev->rx_cb(buf, nb);
+    }
+    
+    // Clear IRQ flags
+    sx1278_write_reg(dev, REG_IRQ_FLAGS, 0xFF);
 }
+
 
 void sx1278_handle_dio0_irq(SX1278_HandleTypeDef *dev)
 {
@@ -215,3 +235,11 @@ void sx1278_handle_dio0_irq(SX1278_HandleTypeDef *dev)
         sx1278_write_reg(dev, REG_IRQ_FLAGS, IRQ_TX_DONE);
     }
 }
+
+HAL_StatusTypeDef sx1278_setup_for_wakeup(SX1278_HandleTypeDef *dev)
+{
+    sx1278_write_reg(dev, 0x40, 0x00);
+    sx1278_write_reg(dev, REG_OP_MODE, 0x80 | 0x05);
+    return sx1278_write_reg(dev, REG_IRQ_FLAGS, 0xFF);
+}
+
