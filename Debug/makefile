@@ -60,8 +60,8 @@ all: main-build
 main-build: tranceiver_clone.elf secondary-outputs
 
 # Tool invocations
-tranceiver_clone.elf tranceiver_clone.map: $(OBJS) $(USER_OBJS) C:\STM32\tranceiver_clone\STM32G031K8TX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
-	arm-none-eabi-gcc -o "tranceiver_clone.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m0plus -T"C:\STM32\tranceiver_clone\STM32G031K8TX_FLASH.ld" --specs=nosys.specs -Wl,-Map="tranceiver_clone.map" -Wl,--gc-sections -static --specs=nano.specs -mfloat-abi=soft -mthumb -u _printf_float -u _scanf_float -Wl,--start-group -lc -lm -Wl,--end-group
+tranceiver_clone.elf tranceiver_clone.map: $(OBJS) $(USER_OBJS) D:\Almaz\tranceiver_clone\STM32G031K8TX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
+	arm-none-eabi-gcc -o "tranceiver_clone.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m0plus -T"D:\Almaz\tranceiver_clone\STM32G031K8TX_FLASH.ld" --specs=nosys.specs -Wl,-Map="tranceiver_clone.map" -Wl,--gc-sections -static --specs=nano.specs -mfloat-abi=soft -mthumb -u _printf_float -u _scanf_float -Wl,--start-group -lc -lm -Wl,--end-group
 	@echo 'Finished building target: $@'
 	@echo ' '
 

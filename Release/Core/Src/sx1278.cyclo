@@ -1,0 +1,12 @@
+../Core/Src/sx1278.c:34:20:cs_low	1
+../Core/Src/sx1278.c:37:20:cs_high	1
+../Core/Src/sx1278.c:41:9:sx1278_read_reg	1
+../Core/Src/sx1278.c:55:19:sx1278_write_reg	1
+../Core/Src/sx1278.c:67:19:sx1278_reset	1
+../Core/Src/sx1278.c:77:19:sx1278_set_mode	1
+../Core/Src/sx1278.c:84:19:sx1278_init	4
+../Core/Src/sx1278.c:125:19:sx1278_start_rx_continuous	1
+../Core/Src/sx1278.c:134:19:sx1278_transmit	4
+../Core/Src/sx1278.c:179:6:sx1278_register_rx_callback	2
+../Core/Src/sx1278.c:215:6:sx1278_handle_dio0_irq	8
+../Core/Src/sx1278.c:239:19:sx1278_setup_for_wakeup	1
