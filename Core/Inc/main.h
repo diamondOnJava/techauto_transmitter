@@ -59,18 +59,12 @@ void Error_Handler(void);
 /* Private defines -----------------------------------------------------------*/
 #define T_NRST_Pin GPIO_PIN_2
 #define T_NRST_GPIO_Port GPIOF
-#define RST_Pin GPIO_PIN_4
-#define RST_GPIO_Port GPIOA
 #define LD3_Pin GPIO_PIN_6
 #define LD3_GPIO_Port GPIOC
-#define NSS_Pin GPIO_PIN_11
-#define NSS_GPIO_Port GPIOA
 #define T_JTMS_Pin GPIO_PIN_13
 #define T_JTMS_GPIO_Port GPIOA
 #define T_JTCK_Pin GPIO_PIN_14
 #define T_JTCK_GPIO_Port GPIOA
-#define DIO0_Pin GPIO_PIN_3
-#define DIO0_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
 
