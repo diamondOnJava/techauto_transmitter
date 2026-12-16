@@ -157,17 +157,17 @@ void RTC_TAMP_IRQHandler(void)
 }
 
 /**
-  * @brief This function handles EXTI line 0 and line 1 interrupts.
+  * @brief This function handles TIM16 global interrupt.
   */
-void EXTI0_1_IRQHandler(void)
+void TIM16_IRQHandler(void)
 {
-  /* USER CODE BEGIN EXTI0_1_IRQn 0 */
+  /* USER CODE BEGIN TIM16_IRQn 0 */
 
-  /* USER CODE END EXTI0_1_IRQn 0 */
-  HAL_GPIO_EXTI_IRQHandler(DIO0_Pin);
-  /* USER CODE BEGIN EXTI0_1_IRQn 1 */
+  /* USER CODE END TIM16_IRQn 0 */
+  HAL_TIM_IRQHandler(&htim16);
+  /* USER CODE BEGIN TIM16_IRQn 1 */
 
-  /* USER CODE END EXTI0_1_IRQn 1 */
+  /* USER CODE END TIM16_IRQn 1 */
 }
 
 /* USER CODE BEGIN 1 */

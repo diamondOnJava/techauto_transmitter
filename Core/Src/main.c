@@ -18,25 +18,46 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include "sx1278.h"
+#include "ikp.h"
 /* USER CODE END Includes */
+
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
 /* USER CODE END PTD */
+
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define RX_BUFFER_MAX_LENGTH 64 // Уменьшен для экономии FLASH
+#define RX_BUFFER_MAX_LENGTH 255 // Максимальная длина пакета LoRa (FIFO SX1278)
+// Строка данных одного узла: N/D/V/P/E (до 26 символов) + данные ИКП + \r\n
+#define NODE_DATA_MAX_LENGTH (26 + IKP_SERIALIZED_MAX_LEN + 2)
 #define TIME_BUFFER_LENGTH 2
 #define LED_Pin GPIO_PIN_5
 #define LED_GPIO_Port GPIOA
-#define RECEIVER_RANK 127U
+#define RECEIVER_RANK 11U
+#define ADS_DEVICE_ADDR 0x90
 
-#define DEBUG_ENABLED 1 // Отключаем отладочные сообщения для экономии места
+#define KP_Pin GPIO_PIN_8
+#define KP_GPIO_Port GPIOB
+#define KZ_Pin GPIO_PIN_9
+#define KZ_GPIO_Port GPIOB
+
+#define ADS_MUX_AIN0_AIN1 0x00 // суммарный потенциал (труба - эл. сравнения)
+#define ADS_MUX_AIN2_AIN3 0x03 // поляризационный потенциал (через КП/КЗ)
+
+#define KP_OPEN() HAL_GPIO_WritePin(KP_GPIO_Port, KP_Pin, GPIO_PIN_RESET)
+#define KP_CLOSE() HAL_GPIO_WritePin(KP_GPIO_Port, KP_Pin, GPIO_PIN_SET)
+#define KZ_OPEN() HAL_GPIO_WritePin(KZ_GPIO_Port, KZ_Pin, GPIO_PIN_RESET)
+#define KZ_CLOSE() HAL_GPIO_WritePin(KZ_GPIO_Port, KZ_Pin, GPIO_PIN_SET)
+
+#define DEBUG_ENABLED 1     // Отключаем отладочные сообщения для экономии места
+#define DX_LR32_UART_TEST 0 // 1: тест DX-LR32; 0: штатная прошивка
 #if DEBUG_ENABLED
 #define DEBUG_MSG(msg)                                              \
   do                                                                \
@@ -63,16 +84,43 @@
 #define MSG_TYPE_SYNC 5U
 #define MSG_HEADER_SIZE 3 // type, network_id, rank
 
+// RS-485 к устройству сопряжения ИКП: USART1 PB6 (TX) / PB7 (RX), DE/~RE трансивера на PB5
+#define RS485_TX_Pin GPIO_PIN_6
+#define RS485_RX_Pin GPIO_PIN_7
+#define RS485_UART_GPIO_Port GPIOB
+#define RS485_DE_Pin GPIO_PIN_5
+#define RS485_DE_GPIO_Port GPIOB
+#define IKP_BAUDRATE 9600U // заводская скорость, п. 6.3.1
+#define IKP_ADDRESS 255U   // заводской адрес, после конфигурирования 1..247
+
+// Эмуляция текущего времени для тестов: часы стартуют с этого момента и идут по RTC
+#define TEST_CLOCK_YEAR 2026U
+#define TEST_CLOCK_MONTH 10U
+#define TEST_CLOCK_DAY 16U
+#define TEST_CLOCK_HOURS 21U
+#define TEST_CLOCK_MINUTES 50U
+
 /* USER CODE END PD */
+
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
 /* USER CODE END PM */
+
 /* Private variables ---------------------------------------------------------*/
 I2C_HandleTypeDef hi2c1;
+
 RTC_HandleTypeDef hrtc;
+
 SPI_HandleTypeDef hspi1;
+
+TIM_HandleTypeDef htim16;
+
 UART_HandleTypeDef huart2;
+
 /* USER CODE BEGIN PV */
+UART_HandleTypeDef huart1; // RS-485, устройство сопряжения ИКП
+IKP_HandleTypeDef ikp;
+
 typedef struct
 {
   uint8_t rank;
@@ -102,25 +150,45 @@ typedef struct
   uint8_t default_alarm_hours;   // Часы будильника по умолчанию
   uint8_t default_alarm_minutes; // Минуты будильника по умолчанию
   uint16_t wakeup_timeout_ms;    // Время пробуждения по таймеру RTC в миллисекундах для STATE_WAIT_CONFIGURATION
+  uint16_t wait_conf_timeout_ms; // Время ожидания приема синхронизации времени
 } DeviceConfig;
 
 Node *this_transmitter = NULL;
 SX1278_HandleTypeDef sx1278;
 HAL_StatusTypeDef lora_status;
+HAL_StatusTypeDef ads_status;
 DeviceConfig device_config;
 DeviceState current_state;
 size_t packet_size = 0;
-int wakeup_flag = 1;
-int alarm_flag = 0;          // Флаг для будильника RTC
-int lora_interrupt_flag = 0; // Флаг прерывания от DIO0
+volatile int wakeup_flag = 1;
+volatile int alarm_flag = 0;          // Флаг для будильника RTC
+volatile int lora_interrupt_flag = 0; // Флаг прерывания от DIO0
 uint8_t *rx_buffer;
 uint8_t rx_buffer_size = 0;
 
-// Переменные для накопления среднего значения
-float accumulated_voltage = 0.0;
-int measurement_count = 0;
+static const uint16_t TD_OPTIONS_US[4] = {200, 400, 800, 1600}; // 0.2/0.4/0.8/1.6 мс
+
+static void TIM16_MicroDelayInit(void)
+{
+  uint32_t timer_clk = HAL_RCC_GetPCLK1Freq();
+  htim16.Init.Prescaler = (timer_clk / 1000000U) - 1U; // 1 тик = 1 мкс
+  htim16.Init.Period = 0xFFFF;                         // макс. ~65.5 мс без переполнения
+  if (HAL_TIM_Base_Init(&htim16) != HAL_OK)
+    Error_Handler();
+}
+
+static inline void delay_us(uint16_t us)
+{
+  __HAL_TIM_SET_COUNTER(&htim16, 0);
+  HAL_TIM_Base_Start(&htim16);
+  while (__HAL_TIM_GET_COUNTER(&htim16) < us)
+  {
+  }
+  HAL_TIM_Base_Stop(&htim16);
+}
 
 /* USER CODE END PV */
+
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
@@ -128,13 +196,13 @@ static void MX_I2C1_Init(void);
 static void MX_SPI1_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_RTC_Init(void);
+static void MX_TIM16_Init(void);
 /* USER CODE BEGIN PFP */
-float read_voltage_ads1115(void);
 void transmit_data(Node *node);
 void check_spi_config(void);
 void SystemClock_Config(void);
 void enter_to_sleep();
-void ads1115_init(void);
+HAL_StatusTypeDef ads1115_init(void);
 void RTC_Init(uint16_t timeout_ms);
 void Alarm_Init(uint8_t hours, uint8_t minutes);
 Node *configure_node(uint8_t rank, uint8_t network_id, size_t buffer_size);
@@ -144,30 +212,172 @@ void sync_time_with_receiver(uint16_t sync_wait_timeout_ms);
 uint8_t serialize_data_packet(Node *node, uint8_t *buffer, size_t buffer_len);
 int deserialize_data_packet(uint8_t *buffer, size_t buffer_len, Node *node);
 void process_sync_packet(uint8_t *buffer, size_t buffer_len);
-void init_measurement_cycle(void);
-void perform_measurement_and_accumulate(void);
 void sx1278_rx_callback(uint8_t *buffer, uint8_t size);
+static void IKP_UART_Init(void);
+IKP_CheckResult ikp_poll(const IKP_Date *date);
+void wall_clock_set(uint16_t year, uint8_t month, uint8_t day, uint8_t hours, uint8_t minutes);
+void wall_clock_get_date(IKP_Date *date);
+static void wall_clock_on_rtc_reset(void);
 /* USER CODE END PFP */
+
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
-void init_measurement_cycle(void)
+#if DX_LR32_UART_TEST
+#define DX_TEST_INTERVAL_MS 10000U
+#define DX_ACK_TIMEOUT_MS 3000U
+static uint32_t dx_last_test_tx;
+static uint8_t dx_waiting_ack;
+
+// Выводит сообщения теста в консоль USART2.
+static void DX_LR32_TestPrint(const char *text)
 {
-  // Сброс счётчиков для накопления среднего
-  accumulated_voltage = 0.0;
-  measurement_count = 0;
+  HAL_UART_Transmit(&huart2, (uint8_t *)text, (uint16_t)strlen(text), 1000);
 }
 
-void perform_measurement_and_accumulate(void)
+// Учитывает только ответ на текущую посылку узла N1D1.
+static void DX_LR32_HandleLine(const char *line)
 {
-  ads1115_init();
-  float voltage = read_voltage_ads1115();
-  if (voltage != -999.0)
-  { // Предполагаем, что -999.0 - ошибка
-    accumulated_voltage += voltage;
-    measurement_count++;
+  if (dx_waiting_ack && HAL_GetTick() - dx_last_test_tx < DX_ACK_TIMEOUT_MS &&
+      strcmp(line, "ACK,N1D1") == 0)
+  {
+    dx_waiting_ack = 0U;
+    DX_LR32_TestPrint("\r\n[ACK] N1D1\r\n");
+    return;
+  }
+
+  DX_LR32_TestPrint("\r\n[RX] ");
+  DX_LR32_TestPrint(line);
+  DX_LR32_TestPrint("\r\n");
+}
+
+// Собирает строку без пауз между чтениями и отбрасывает повреждённый кадр целиком.
+static void DX_LR32_ServiceRadio(void)
+{
+  static char line[128];
+  static size_t length;
+  static uint32_t last_byte_ms;
+  static uint8_t discard;
+  uint8_t byte;
+
+  // При 9600 8N1 следующий байт приходит через 1,04 мс.
+  HAL_StatusTypeDef status = HAL_UART_Receive(&huart1, &byte, 1U, 5U);
+  uint32_t now = HAL_GetTick();
+  uint32_t errors = huart1.Instance->ISR & (UART_FLAG_ORE | UART_FLAG_FE | UART_FLAG_NE);
+
+  // После потери разделителя следующий пакет должен начаться с чистого буфера.
+  if ((length || discard) && (now - last_byte_ms >= 500U))
+  {
+    if (!discard)
+      DX_LR32_TestPrint("\r\n[RX] Incomplete line\r\n");
+    length = 0U;
+    discard = 0U;
+  }
+
+  if (errors || HAL_UART_GetError(&huart1) != HAL_UART_ERROR_NONE ||
+      (status != HAL_OK && status != HAL_TIMEOUT))
+  {
+    __HAL_UART_CLEAR_FLAG(&huart1, UART_CLEAR_OREF | UART_CLEAR_FEF | UART_CLEAR_NEF);
+    if (!discard)
+      DX_LR32_TestPrint("\r\n[UART1 RX ERROR] Line discarded\r\n");
+    discard = 1U;
+    last_byte_ms = now;
+    return;
+  }
+  if (status == HAL_TIMEOUT)
+    return;
+
+  last_byte_ms = now;
+  if (byte == '\r' || byte == '\n')
+  {
+    if (length && !discard)
+    {
+      line[length] = '\0';
+      DX_LR32_HandleLine(line);
+    }
+    length = 0U;
+    discard = 0U;
+    return;
+  }
+
+  if (discard)
+    return;
+
+  if (byte < 0x20U || byte > 0x7EU || length >= sizeof(line) - 1U)
+  {
+    discard = 1U;
+    DX_LR32_TestPrint("\r\n[RX] Invalid or oversized line\r\n");
+    return;
+  }
+  line[length++] = (char)byte;
+}
+
+// Запускает ожидание ACK только после успешной передачи пакета в модуль.
+static void DX_LR32_SendEmulatedPacket(void)
+{
+  static const char packet[] = "N1D1V0.000P0.000E0I123456G300S42W55C3/9T1Z240517\r\n";
+  HAL_StatusTypeDef status = HAL_UART_Transmit(&huart1, (uint8_t *)packet, sizeof(packet) - 1U, 1000);
+  dx_last_test_tx = HAL_GetTick();
+  dx_waiting_ack = (status == HAL_OK);
+  if (!dx_waiting_ack)
+  {
+    DX_LR32_TestPrint("\r\n[UART1 TX ERROR]\r\n");
+    return;
+  }
+
+  DX_LR32_TestPrint("\r\n[TX] emulated packet: ");
+  DX_LR32_TestPrint(packet);
+}
+
+// Обслуживает приём, тайм-аут ACK и периодическую отправку.
+static void DX_LR32_TestTask(void)
+{
+  DX_LR32_ServiceRadio();
+  uint32_t now = HAL_GetTick();
+  if (dx_waiting_ack && (uint32_t)(now - dx_last_test_tx) >= DX_ACK_TIMEOUT_MS)
+  {
+    dx_waiting_ack = 0U;
+    DX_LR32_TestPrint("\r\n[ACK TIMEOUT] No receiver response\r\n");
+  }
+  if ((uint32_t)(now - dx_last_test_tx) >= DX_TEST_INTERVAL_MS)
+  {
+    DX_LR32_SendEmulatedPacket();
   }
 }
+
+// Настраивает USART1 для DX-LR32 на PB6 (TX) и PB7 (RX).
+static void DX_LR32_UART_Init(void)
+{
+  GPIO_InitTypeDef gpio = {0};
+  __HAL_RCC_USART1_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  // USART1 PB6/PB7 connects the module. USART2 PA2/PA3 is the terminal.
+  gpio.Pin = GPIO_PIN_6 | GPIO_PIN_7;
+  gpio.Mode = GPIO_MODE_AF_PP;
+  gpio.Pull = GPIO_PULLUP;
+  gpio.Speed = GPIO_SPEED_FREQ_LOW;
+  gpio.Alternate = GPIO_AF0_USART1;
+  HAL_GPIO_Init(GPIOB, &gpio);
+
+  huart1.Instance = USART1;
+  huart1.Init.BaudRate = 9600;
+  huart1.Init.WordLength = UART_WORDLENGTH_8B;
+  huart1.Init.StopBits = UART_STOPBITS_1;
+  huart1.Init.Parity = UART_PARITY_NONE;
+  huart1.Init.Mode = UART_MODE_TX_RX;
+  huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart1.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart1.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  huart1.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart1) != HAL_OK ||
+      HAL_UARTEx_EnableFifoMode(&huart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+#endif
 
 /*********************  Функции для работы с Node и обработки пакетов *********/
 Node *configure_node(uint8_t rank, uint8_t network_id, size_t buffer_size)
@@ -365,13 +575,9 @@ void process_sync_packet(uint8_t *buffer, size_t buffer_len)
   {
     return;
   }
-  // Устанавливаем будильник на время передачи (например, 9:30)
   Alarm_Init(hours, minutes);
-  DEBUG_PRINTF("Alarm initialized for %d hours, %d minutes\r\n", hours, minutes);
-  // Передаем время далее по сети
+  DEBUG_PRINTF("Sync commad from receiver was parsed! Alarm initialized for %d hours, %d minutes\r\n", hours, minutes);
   lora_status = sx1278_transmit(&sx1278, buffer, buffer_len, 200);
-  // Инициализируем цикл измерений
-  init_measurement_cycle();
 }
 
 void debug_node_contents(Node *node)
@@ -392,40 +598,78 @@ void debug_node_contents(Node *node)
 }
 
 /*************************  Функции для АЦП и отправки данных */
-float read_voltage_ads1115(void)
+
+static HAL_StatusTypeDef ads1115_configure(uint16_t mux_bits)
 {
-  uint16_t config[2] = {0};
-  int16_t raw_value;
-  float voltage;
-
-  HAL_StatusTypeDef isReady = HAL_I2C_IsDeviceReady(&hi2c1, 0x90, 5, 100);
-  if (isReady != HAL_OK)
-  {
+  uint16_t config = (0x01 << 15) | (mux_bits << 12) | (0x00 << 9) |
+                    (0x01 << 8) | (0x04 << 5) | (0x03 << 0);
+  uint8_t config_data[3] = {0x01, config >> 8, config & 0xFF};
+  if (HAL_I2C_IsDeviceReady(&hi2c1, ADS_DEVICE_ADDR, 5, 1000) != HAL_OK)
     Error_Handler();
-  }
-
-  // Запрос данных от АЦП
-  HAL_StatusTypeDef status =
-      HAL_I2C_Master_Transmit(&hi2c1, 0x90, (uint8_t[]){0x00}, 1, 100);
+  HAL_Delay(1);
+  HAL_StatusTypeDef status = HAL_I2C_Master_Transmit(&hi2c1, ADS_DEVICE_ADDR, config_data, 3, 1000);
   if (status != HAL_OK)
-  {
     Error_Handler();
-  }
-
-  status = HAL_I2C_Master_Receive(&hi2c1, 0x90, (uint8_t *)&config, 2, 100);
-  if (status != HAL_OK)
-  {
-    Error_Handler();
-  }
-
-  // Конвертация
-  raw_value = ((config[0] << 8) | config[1]);
-  voltage = (raw_value * 6.144) / 32768.0;
-
-  DEBUG_PRINTF("Measured protection potential V = %1.3f \r\n", voltage);
-
-  return voltage;
+  return status;
 }
+
+// Результат в мВ. Без float: printf/арифметика с плавающей точкой занимали ~25 КБ Flash.
+// PGA ±6.144 В: 1 LSB = 6144 / 32768 = 3/16 мВ, округление к ближайшему.
+static int32_t ads1115_read_conversion(void)
+{
+  uint8_t raw[2];
+  HAL_Delay(20); // запас по времени преобразования при 128 SPS
+  // После записи конфигурации указатель ADS1115 остаётся на регистре 0x01.
+  // Перед чтением результата явно выбираем регистр преобразования (0x00).
+  uint8_t conversion_register = 0x00;
+  if (HAL_I2C_Master_Transmit(&hi2c1, ADS_DEVICE_ADDR, &conversion_register, 1, 500) != HAL_OK)
+    Error_Handler();
+  if (HAL_I2C_Master_Receive(&hi2c1, ADS_DEVICE_ADDR, raw, 2, 500) != HAL_OK)
+    Error_Handler();
+  int32_t raw_value = (int16_t)((raw[0] << 8) | raw[1]);
+  int32_t scaled = raw_value * 3;
+  return scaled >= 0 ? (scaled + 8) / 16 : -((-scaled + 8) / 16);
+}
+
+// -712 -> "-0.712" (формат, который ожидает приёмник)
+static void format_millivolts(char *buf, size_t len, int32_t mv)
+{
+  uint32_t a = mv < 0 ? (uint32_t)(-mv) : (uint32_t)mv;
+  snprintf(buf, len, "%s%lu.%03lu", mv < 0 ? "-" : "", (unsigned long)(a / 1000), (unsigned long)(a % 1000));
+}
+
+int32_t read_polarization_potential(uint16_t td_us)
+{
+  // Фаза поляризации: КП замкнут, КЗ разомкнут
+  KP_CLOSE();
+  KZ_OPEN();
+  HAL_Delay(50); // время поляризации датчика — подобрать экспериментально
+
+  // Спад импульса поляризации
+  KP_OPEN();
+  delay_us(td_us); // задержка фронта заряда (0.2-1.6 мс из ряда S1)
+
+  // Перенос заряда на C1
+  KZ_CLOSE();
+  HAL_Delay(5); // установление RC (R≈10к * C1≈0.1мкФ = 1мс, берём запас)
+  KZ_OPEN();    // изолируем C1 перед измерением
+
+  ads1115_configure(ADS_MUX_AIN2_AIN3);
+  int32_t v_pol_mv = ads1115_read_conversion();
+
+  KP_CLOSE(); // возврат в состояние покоя
+
+  DEBUG_PRINTF("Polarization potential = %ld mV (td=%u us)\r\n", (long)v_pol_mv, td_us);
+  return v_pol_mv;
+}
+
+int32_t read_full_potential(void)
+{
+  ads1115_configure(ADS_MUX_AIN0_AIN1);
+  return ads1115_read_conversion();
+}
+
+// Отправка данных
 
 void transmit_data(Node *node)
 {
@@ -435,15 +679,38 @@ void transmit_data(Node *node)
     return;
   }
 
+  // Опрос устройства сопряжения ИКП на текущую дату
+  IKP_Date today;
+  wall_clock_get_date(&today);
+  IKP_CheckResult ikp_result = ikp_poll(&today);
+  char ikp_str[IKP_SERIALIZED_MAX_LEN];
+  ikp_serialize(&ikp_result, ikp_str, sizeof(ikp_str));
+
   // Формируем строку данных текущего узла
-  float avg_voltage = (measurement_count > 0) ? (accumulated_voltage / measurement_count) : 0.0;
+  ads1115_init();
+  HAL_Delay(50);
+
+  int32_t full_mv = read_full_potential();
+  int32_t pol_mv = read_polarization_potential(TD_OPTIONS_US[0]);
+
   char err_code[3] = "E0";
-  if (avg_voltage < -3.5 || avg_voltage > 3.5)
+  if (full_mv < -3500 || full_mv > 3500)
   {
     strcpy(err_code, "E1");
   }
-  char packet_str[64]; // Размер строки данных
-  snprintf(packet_str, sizeof(packet_str), "N%dD%dV%.3f%s\r\n", node->network_id, node->rank, avg_voltage, err_code);
+  if (pol_mv < -3500 || pol_mv > 3500)
+  {
+    strcpy(err_code, "E2");
+  }
+
+  char full_str[8], pol_str[8]; // АЦП выдаёт не больше ±6144 мВ: "-6.144"
+  format_millivolts(full_str, sizeof(full_str), full_mv);
+  format_millivolts(pol_str, sizeof(pol_str), pol_mv);
+
+  // Пример: N1D5V-0.712P-0.698E0I123456G300S42W55C3/9T1Z240517 (до NODE_DATA_MAX_LENGTH символов)
+  char packet_str[NODE_DATA_MAX_LENGTH + 1];
+  snprintf(packet_str, sizeof(packet_str), "N%dD%dV%sP%s%s%s\r\n",
+           node->network_id, node->rank, full_str, pol_str, err_code, ikp_str);
 
   // Заполняем буфер узла данными от самого себя
   if (push_to_packet(node, node->rank, packet_str) != 0)
@@ -495,8 +762,9 @@ void receive_transmit()
     /* Пока не получим сообщение предыдущего и не истечет таймаут */
     while (current_state == STATE_WAIT_DATA)
     {
-      if (HAL_GetTick() - current_tick > total_wait_time_ms) {
-    	  current_state = STATE_RECEIVE_TIMEOUT;
+      if (HAL_GetTick() - current_tick > total_wait_time_ms)
+      {
+        current_state = STATE_RECEIVE_TIMEOUT;
       }
       if (lora_interrupt_flag)
       {
@@ -532,10 +800,10 @@ void receive_transmit()
     }
   }
 
-  current_state = STATE_TRANSMIT;
+  current_state = STATE_WAIT_SYNC;
 }
 
-void ads1115_init()
+HAL_StatusTypeDef ads1115_init()
 {
   uint16_t config = (0x01 << 15) | // OS: выполняем конвертацию
                     (0x00 << 12) | // MUX: A0-A1 (дифф режим)
@@ -545,16 +813,18 @@ void ads1115_init()
                     (0x03 << 0);   // COMP_QUE: компаратор встроенный
 
   uint8_t config_data[3] = {0x01, config >> 8, config & 0xFF};
-  HAL_StatusTypeDef isAdsReady = HAL_I2C_IsDeviceReady(&hi2c1, 0x90, 5, 1000);
+  HAL_StatusTypeDef isAdsReady = HAL_I2C_IsDeviceReady(&hi2c1, ADS_DEVICE_ADDR, 5, 1000);
   if (isAdsReady != HAL_OK)
   {
     Error_Handler();
   }
-  HAL_StatusTypeDef status = HAL_I2C_Master_Transmit(&hi2c1, 0x90, config_data, 3, 1000);
+  HAL_Delay(20);
+  HAL_StatusTypeDef status = HAL_I2C_Master_Transmit(&hi2c1, ADS_DEVICE_ADDR, config_data, 3, 1000);
   if (status != HAL_OK)
   {
     Error_Handler();
   }
+  return isAdsReady;
 }
 
 void sync_time_with_receiver(uint16_t sync_wait_timeout_ms)
@@ -587,7 +857,6 @@ void sync_time_with_receiver(uint16_t sync_wait_timeout_ms)
   {
     DEBUG_MSG("Timeout occured: default init\r\n");
     Alarm_Init(device_config.default_alarm_hours, device_config.default_alarm_minutes);
-    init_measurement_cycle();
     current_state = STATE_MEASUREMENT;
   }
 }
@@ -606,7 +875,7 @@ void RTC_Init(uint16_t timeout_ms)
   // LSI = 32768 / (16 * 1000) = 2.048 Hz -> 488.28125 ms per tick
   // Для 10 секунд -> 10000 / 488.28125 ~= 20.48 -> округляем вверх
   // Итоговая формула uint16_t period = (timeout_ms * 32768) / (1000 * 16);
-  uint16_t period = RTC_WAKEUP_PERIOD_10S;
+  uint16_t period = (timeout_ms * 32768) / (1000 * 16);
 
   if (HAL_RTCEx_SetWakeUpTimer_IT(&hrtc, period, RTC_WAKEUPCLOCK_RTCCLK_DIV16) != HAL_OK)
   {
@@ -628,6 +897,8 @@ void Alarm_Init(uint8_t hours, uint8_t minutes)
   RTC_TimeTypeDef sTime = {0};
   RTC_DateTypeDef sDate = {0};
   RTC_AlarmTypeDef sAlarm = {0};
+
+  wall_clock_on_rtc_reset();
 
   // Устанавливаем текущее время в 00:00:00 (или текущее, если доступно)
   sTime.Hours = 0;
@@ -691,24 +962,20 @@ void enter_to_sleep()
   uint32_t dio0_exti_line = EXTI->IMR1 & DIO0_Pin; // Сохраняем маску EXTI
 
   // Отключаем периферию
-  HAL_SPI_DeInit(&hspi1);
-  HAL_I2C_DeInit(&hi2c1);
-  HAL_UART_DeInit(&huart2);
-
-  __HAL_RCC_USART2_CLK_DISABLE();
-  __HAL_RCC_I2C1_CLK_DISABLE();
-  __HAL_RCC_SPI1_CLK_DISABLE();
-
-  __HAL_RCC_PWR_CLK_ENABLE();
+  //  HAL_SPI_DeInit(&hspi1);
+  //  HAL_I2C_DeInit(&hi2c1);
+  //  HAL_UART_DeInit(&huart2);
+  //
+  //  __HAL_RCC_USART2_CLK_DISABLE();
+  //  __HAL_RCC_I2C1_CLK_DISABLE();
+  //  __HAL_RCC_SPI1_CLK_DISABLE();
+  //
+  //  __HAL_RCC_PWR_CLK_ENABLE();
 
   EXTI->IMR1 |= dio0_exti_line; // Восстанавливаем маску EXTI
 
-  // Очищаем флаги
-  __HAL_PWR_CLEAR_FLAG(PWR_FLAG_WUF);
-  __HAL_RTC_CLEAR_FLAG(&hrtc, RTC_FLAG_WUTF);
-
   HAL_SuspendTick();
-  HAL_PWR_EnterSLEEPMode(PWR_LOWPOWERREGULATOR_ON, PWR_SLEEPENTRY_WFI);
+  HAL_PWR_EnterSTOPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
   HAL_ResumeTick();
 
   // После пробуждения - полная переинициализация
@@ -717,11 +984,13 @@ void enter_to_sleep()
   MX_USART2_UART_Init();
   MX_SPI1_Init();
   MX_I2C1_Init();
+  IKP_UART_Init();
 
   // Переинициализация LoRa
   sx1278_init(&sx1278);
   sx1278_register_rx_callback(&sx1278, sx1278_rx_callback);
-  sx1278_start_rx_continuous(&sx1278);
+  //  sx1278_start_rx_continuous(&sx1278);
+  //  ads1115_init();
 }
 
 void check_spi_config(void)
@@ -765,20 +1034,177 @@ void sx1278_rx_callback(uint8_t *buffer, uint8_t size)
   }
 }
 
+/*************************  RS-485: устройство сопряжения ИКП (ModBus RTU) */
+
+// USART1 настраивается здесь, а не в CubeMX, поэтому GPIO и тактирование включаются вручную
+static void IKP_UART_Init(void)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+  __HAL_RCC_USART1_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  GPIO_InitStruct.Pin = RS485_TX_Pin | RS485_RX_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  GPIO_InitStruct.Alternate = GPIO_AF0_USART1;
+  HAL_GPIO_Init(RS485_UART_GPIO_Port, &GPIO_InitStruct);
+
+  HAL_GPIO_WritePin(RS485_DE_GPIO_Port, RS485_DE_Pin, GPIO_PIN_RESET); // трансивер на приём
+  GPIO_InitStruct.Pin = RS485_DE_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Alternate = 0;
+  HAL_GPIO_Init(RS485_DE_GPIO_Port, &GPIO_InitStruct);
+
+  // RTU: 1 старт-бит, 8 бит данных, без паритета, 1 стоп-бит (п. 6.3.2)
+  huart1.Instance = USART1;
+  huart1.Init.BaudRate = IKP_BAUDRATE;
+  huart1.Init.WordLength = UART_WORDLENGTH_8B;
+  huart1.Init.StopBits = UART_STOPBITS_1;
+  huart1.Init.Parity = UART_PARITY_NONE;
+  huart1.Init.Mode = UART_MODE_TX_RX;
+  huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart1.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart1.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  huart1.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+// Расчёт и чтение глубины/скорости коррозии на дату date.
+// Результат CCHECK и CCHECKVIR собирается в один объект; при status != IKP_OK данные недостоверны.
+IKP_CheckResult ikp_poll(const IKP_Date *date)
+{
+  IKP_CheckResult res = {0};
+  IKP_Status st;
+
+  DEBUG_PRINTF("IKP poll, date %02u.%02u.20%02u\r\n", date->day, date->month, date->year);
+
+  st = ikp_check_wsd(&ikp, date);
+  DEBUG_PRINTF("IKP CCHECKWSD: st=%d exc=%d\r\n", st, ikp.last_exception);
+
+  st = ikp_check_virtual_wsd(&ikp, date);
+  DEBUG_PRINTF("IKP CCHECKVIRWSD: st=%d exc=%d\r\n", st, ikp.last_exception);
+
+  if (ikp_check(&ikp, date, &res) == IKP_OK)
+  {
+    ikp_check_virtual(&ikp, date, &res);
+  }
+
+  if (res.status == IKP_OK)
+  {
+    DEBUG_PRINTF("IKP: id=%lu deep=%u um speed=%u vspeed=%u um/y cells=%u/%u\r\n",
+                 (unsigned long)res.id, res.depth_um, res.speed_um_year,
+                 res.virtual_speed_um_year, res.corroded_cells, res.total_cells);
+  }
+  else
+  {
+    DEBUG_PRINTF("IKP poll failed: st=%d exc=%d\r\n", res.status, res.exception);
+  }
+  return res;
+}
+
+/*************************  Часы (эмуляция текущего времени для тестов) */
+
+// RTC используется как относительный таймер: Alarm_Init сбрасывает его в 00:00:00 01.01.2000.
+// Поэтому текущее время = точка отсчёта на момент последнего сброса RTC + показания RTC.
+static uint32_t wall_clock_base_s = 0; // секунды от 01.01.2000 00:00:00
+
+static uint8_t days_in_month(uint16_t year, uint8_t month)
+{
+  static const uint8_t days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  return (month == 2 && (year % 4) == 0) ? 29 : days[month - 1]; // верно для 2000..2099
+}
+
+static uint16_t days_in_year(uint16_t year)
+{
+  return (year % 4) == 0 ? 366 : 365;
+}
+
+// Секунды от 01.01.2000 00:00:00
+static uint32_t datetime_to_seconds(uint16_t year, uint8_t month, uint8_t day,
+                                    uint8_t hours, uint8_t minutes, uint8_t seconds)
+{
+  uint32_t days = day - 1;
+  for (uint16_t y = 2000; y < year; y++)
+    days += days_in_year(y);
+  for (uint8_t m = 1; m < month; m++)
+    days += days_in_month(year, m);
+  return days * 86400UL + hours * 3600UL + minutes * 60UL + seconds;
+}
+
+static uint32_t rtc_elapsed_seconds(void)
+{
+  RTC_TimeTypeDef t;
+  RTC_DateTypeDef d;
+  HAL_RTC_GetTime(&hrtc, &t, RTC_FORMAT_BIN);
+  HAL_RTC_GetDate(&hrtc, &d, RTC_FORMAT_BIN); // после GetTime: снимает блокировку теневых регистров
+  return datetime_to_seconds(2000 + d.Year, d.Month, d.Date, t.Hours, t.Minutes, t.Seconds);
+}
+
+void wall_clock_set(uint16_t year, uint8_t month, uint8_t day, uint8_t hours, uint8_t minutes)
+{
+  wall_clock_base_s = datetime_to_seconds(year, month, day, hours, minutes, 0) - rtc_elapsed_seconds();
+}
+
+// Вызывается перед сбросом RTC, чтобы не потерять уже прошедшее время
+static void wall_clock_on_rtc_reset(void)
+{
+  wall_clock_base_s += rtc_elapsed_seconds();
+}
+
+void wall_clock_get_date(IKP_Date *date)
+{
+  uint32_t days = (wall_clock_base_s + rtc_elapsed_seconds()) / 86400UL;
+  uint16_t year = 2000;
+  while (days >= days_in_year(year))
+  {
+    days -= days_in_year(year);
+    year++;
+  }
+  uint8_t month = 1;
+  while (days >= days_in_month(year, month))
+  {
+    days -= days_in_month(year, month);
+    month++;
+  }
+  date->year = (uint8_t)(year - 2000);
+  date->month = month;
+  date->day = (uint8_t)(days + 1);
+}
+
 /* USER CODE END 0 */
 
 /**
- * @brief  The application entry point.
- * @retval int
- */
+  * @brief  The application entry point.
+  * @retval int
+  */
 int main(void)
 {
+
   /* USER CODE BEGIN 1 */
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
+
+  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
   HAL_Init();
+
+  /* USER CODE BEGIN Init */
+
+  /* USER CODE END Init */
+
+  /* Configure the system clock */
   SystemClock_Config();
+
+  /* USER CODE BEGIN SysInit */
+
+  /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
@@ -786,8 +1212,10 @@ int main(void)
   MX_SPI1_Init();
   MX_USART2_UART_Init();
   MX_RTC_Init();
-
+  MX_TIM16_Init();
   /* USER CODE BEGIN 2 */
+
+  TIM16_MicroDelayInit();
   sx1278.cs_port = NSS_GPIO_Port;
   sx1278.cs_pin = NSS_Pin;
   sx1278.reset_port = RST_GPIO_Port;
@@ -796,21 +1224,38 @@ int main(void)
   sx1278.dio0_pin = DIO0_Pin;
   sx1278.hspi = &hspi1;
 
+  IKP_UART_Init();
+  ikp.huart = &huart1;
+  ikp.de_port = RS485_DE_GPIO_Port;
+  ikp.de_pin = RS485_DE_Pin;
+  ikp.address = IKP_ADDRESS;
+  ikp_init(&ikp);
+  // Устройство сопряжения выходит на рабочий режим не более чем за 2 с после подачи питания
+  HAL_Delay(2000);
+
+  wall_clock_set(TEST_CLOCK_YEAR, TEST_CLOCK_MONTH, TEST_CLOCK_DAY, TEST_CLOCK_HOURS, TEST_CLOCK_MINUTES);
+
+  ads_status = ads1115_init();
   lora_status = sx1278_init(&sx1278);
   sx1278_register_rx_callback(&sx1278, sx1278_rx_callback);
   if (lora_status != HAL_OK)
   {
     Error_Handler();
   }
+  else
+  {
+    DEBUG_MSG("SX1278 was succesfully initialized!\r\n");
+  }
 
-  device_config.rank = 1;                     // Пример: 3
-  device_config.network_id = 1;               // Пример: 1
-  device_config.buffer_size = 32;             // Размер одной строки данных
-  device_config.wait_timeout_ms = 5000;       // 5 sec на ранг
-  device_config.sync_wait_timeout_ms = 10000; // 30 sec
+  device_config.rank = 2;                           // Пример: 3
+  device_config.network_id = 1;                     // Пример: 1
+  device_config.buffer_size = NODE_DATA_MAX_LENGTH; // Размер одной строки данных
+  device_config.wait_timeout_ms = 5000;             // 5 sec на ранг
+  device_config.sync_wait_timeout_ms = 10000;       // 30 sec
   device_config.default_alarm_hours = 0;
   device_config.default_alarm_minutes = 1;
   device_config.wakeup_timeout_ms = 10000; // 10 sec
+  device_config.wait_conf_timeout_ms = 60000;
 
   this_transmitter = configure_node(device_config.rank, device_config.network_id, device_config.buffer_size);
   if (!this_transmitter)
@@ -819,29 +1264,32 @@ int main(void)
     while (1)
       ;
   }
-  current_state = STATE_MEASUREMENT;
+  else
+  {
+    DEBUG_PRINTF("Device's buffer was initialized succesfully! Device configuration: rank = %d, network ID = %d\r\n",
+                 device_config.rank, device_config.network_id);
+  }
+  current_state = STATE_WAIT_CONFIGURATION;
   lora_status = sx1278_start_rx_continuous(&sx1278);
 
   /* USER CODE END 2 */
 
   /* Infinite loop */
+  /* USER CODE BEGIN WHILE */
   while (1)
   {
     switch (current_state)
     {
-      // ИСПРАВЛЕНО:
     case STATE_WAIT_CONFIGURATION:
-      lora_status = sx1278_setup_for_wakeup(&sx1278);
-      // Режим сна
-      HAL_SuspendTick();
-      HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
-      HAL_ResumeTick();
       while (current_state == STATE_WAIT_CONFIGURATION)
       {
+        RTC_Init(device_config.wait_conf_timeout_ms);
+        enter_to_sleep();
+
+        RTC_Stop();
         if (lora_interrupt_flag)
         {
           lora_interrupt_flag = 0;
-          // ИСПРАВЛЕНО: правильная проверка
           if (rx_buffer && rx_buffer_size > 0 && rx_buffer[0] == MSG_TYPE_SYNC)
           {
             process_sync_packet(rx_buffer, rx_buffer_size);
@@ -851,15 +1299,16 @@ int main(void)
           else
           {
             lora_status = sx1278_start_rx_continuous(&sx1278);
-            lora_status = sx1278_setup_for_wakeup(&sx1278);
-            HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
           }
+        }
+        else if (wakeup_flag)
+        {
+          Alarm_Init(device_config.default_alarm_hours, device_config.default_alarm_minutes);
+          current_state = STATE_MEASUREMENT;
         }
         else
         {
-          // Конфигурируем модуль в сон и засыпаем
-          lora_status = sx1278_setup_for_wakeup(&sx1278);
-          HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
+          lora_status = sx1278_start_rx_continuous(&sx1278);
         }
         HAL_Delay(50); // Небольшая задержка для экономии энергии
       }
@@ -873,7 +1322,6 @@ int main(void)
       }
       else
       {
-        perform_measurement_and_accumulate();
         transmit_data(this_transmitter);
         debug_node_contents(this_transmitter);
         // Ставим блок пробуждения и засыпаем
@@ -912,27 +1360,36 @@ int main(void)
     default:
       current_state = STATE_MEASUREMENT;
     }
+    /* USER CODE END WHILE */
+
+    /* USER CODE BEGIN 3 */
   }
+  /* USER CODE END 3 */
 }
 
 /**
- * @brief System Clock Configuration
- * @retval None
- */
+  * @brief System Clock Configuration
+  * @retval None
+  */
 void SystemClock_Config(void)
 {
-  // ... (остаётся как в оригинале)
-  // ВАЖНО: Убедитесь, что RTC использует LSE
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
-  RCC_PeriphCLKInitTypeDef PeriphClkInit = {0}; // Добавлено
 
+  /** Configure the main internal regulator output voltage
+  */
   HAL_PWREx_ControlVoltageScaling(PWR_REGULATOR_VOLTAGE_SCALE1);
+
+  /** Configure LSE Drive Capability
+  */
   HAL_PWR_EnableBkUpAccess();
   __HAL_RCC_LSEDRIVE_CONFIG(RCC_LSEDRIVE_LOW);
 
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI | RCC_OSCILLATORTYPE_LSE;
-  RCC_OscInitStruct.LSEState = RCC_LSE_ON; // КРИТИЧНО: LSE должен быть включён
+  /** Initializes the RCC Oscillators according to the specified parameters
+  * in the RCC_OscInitTypeDef structure.
+  */
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI|RCC_OSCILLATORTYPE_LSE;
+  RCC_OscInitStruct.LSEState = RCC_LSE_ON;
   RCC_OscInitStruct.HSIState = RCC_HSI_ON;
   RCC_OscInitStruct.HSIDiv = RCC_HSI_DIV1;
   RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
@@ -948,25 +1405,25 @@ void SystemClock_Config(void)
     Error_Handler();
   }
 
-  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1;
+  /** Initializes the CPU, AHB and APB buses clocks
+  */
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                              |RCC_CLOCKTYPE_PCLK1;
   RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
   RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV4;
   RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+
   if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK)
   {
     Error_Handler();
   }
-
-  // КРИТИЧНО: Настройка RTC на LSE
-  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_RTC;
-  PeriphClkInit.RTCClockSelection = RCC_RTCCLKSOURCE_LSE; // Используем LSE
 }
 
 /**
- * @brief I2C1 Initialization Function
- * @param None
- * @retval None
- */
+  * @brief I2C1 Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_I2C1_Init(void)
 {
 
@@ -992,14 +1449,14 @@ static void MX_I2C1_Init(void)
   }
 
   /** Configure Analogue filter
-   */
+  */
   if (HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE) != HAL_OK)
   {
     Error_Handler();
   }
 
   /** Configure Digital filter
-   */
+  */
   if (HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0) != HAL_OK)
   {
     Error_Handler();
@@ -1007,13 +1464,14 @@ static void MX_I2C1_Init(void)
   /* USER CODE BEGIN I2C1_Init 2 */
 
   /* USER CODE END I2C1_Init 2 */
+
 }
 
 /**
- * @brief RTC Initialization Function
- * @param None
- * @retval None
- */
+  * @brief RTC Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_RTC_Init(void)
 {
 
@@ -1037,7 +1495,7 @@ static void MX_RTC_Init(void)
   /* USER CODE END RTC_Init 1 */
 
   /** Initialize RTC Only
-   */
+  */
   hrtc.Instance = RTC;
   hrtc.Init.HourFormat = RTC_HOURFORMAT_24;
   hrtc.Init.AsynchPrediv = 127;
@@ -1057,8 +1515,8 @@ static void MX_RTC_Init(void)
   /* USER CODE END Check_RTC_BKUP */
 
   /** Initialize RTC and set the Time and Date
-   */
-  /*sTime.Hours = 0;
+  */
+  sTime.Hours = 0;
   sTime.Minutes = 0;
   sTime.Seconds = 0;
   sTime.SubSeconds = 0;
@@ -1076,11 +1534,11 @@ static void MX_RTC_Init(void)
   if (HAL_RTC_SetDate(&hrtc, &sDate, RTC_FORMAT_BIN) != HAL_OK)
   {
     Error_Handler();
-  }*/
+  }
 
   /** Enable the Alarm A
-   */
-  /*sAlarm.AlarmTime.Hours = 0;
+  */
+  sAlarm.AlarmTime.Hours = 0;
   sAlarm.AlarmTime.Minutes = 1;
   sAlarm.AlarmTime.Seconds = 0;
   sAlarm.AlarmTime.SubSeconds = 0;
@@ -1094,24 +1552,25 @@ static void MX_RTC_Init(void)
   if (HAL_RTC_SetAlarm_IT(&hrtc, &sAlarm, RTC_FORMAT_BIN) != HAL_OK)
   {
     Error_Handler();
-  }*/
+  }
 
   /** Enable the WakeUp
-   */
-  /*if (HAL_RTCEx_SetWakeUpTimer_IT(&hrtc, 20428, RTC_WAKEUPCLOCK_RTCCLK_DIV16) != HAL_OK)
+  */
+  if (HAL_RTCEx_SetWakeUpTimer_IT(&hrtc, 20428, RTC_WAKEUPCLOCK_RTCCLK_DIV16) != HAL_OK)
   {
     Error_Handler();
-  }*/
+  }
   /* USER CODE BEGIN RTC_Init 2 */
 
   /* USER CODE END RTC_Init 2 */
+
 }
 
 /**
- * @brief SPI1 Initialization Function
- * @param None
- * @retval None
- */
+  * @brief SPI1 Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_SPI1_Init(void)
 {
 
@@ -1143,13 +1602,46 @@ static void MX_SPI1_Init(void)
   }
   /* USER CODE BEGIN SPI1_Init 2 */
   /* USER CODE END SPI1_Init 2 */
+
 }
 
 /**
- * @brief USART2 Initialization Function
- * @param None
- * @retval None
- */
+  * @brief TIM16 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM16_Init(void)
+{
+
+  /* USER CODE BEGIN TIM16_Init 0 */
+
+  /* USER CODE END TIM16_Init 0 */
+
+  /* USER CODE BEGIN TIM16_Init 1 */
+
+  /* USER CODE END TIM16_Init 1 */
+  htim16.Instance = TIM16;
+  htim16.Init.Prescaler = 0;
+  htim16.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim16.Init.Period = 65535;
+  htim16.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim16.Init.RepetitionCounter = 0;
+  htim16.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim16) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM16_Init 2 */
+
+  /* USER CODE END TIM16_Init 2 */
+
+}
+
+/**
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_USART2_UART_Init(void)
 {
 
@@ -1178,17 +1670,26 @@ static void MX_USART2_UART_Init(void)
   /* USER CODE BEGIN USART2_Init 2 */
 
   /* USER CODE END USART2_Init 2 */
+
 }
 
 /**
- * @brief GPIO Initialization Function
- * @param None
- * @retval None
- */
+  * @brief GPIO Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_GPIO_Init(void)
 {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
+
+  GPIO_InitStruct.Pin = KP_Pin | KZ_Pin; // если на одном порту; иначе двумя вызовами
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(KP_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_WritePin(KP_GPIO_Port, KP_Pin, GPIO_PIN_SET);   // КП замкнут (состояние покоя)
+  HAL_GPIO_WritePin(KZ_GPIO_Port, KZ_Pin, GPIO_PIN_RESET); // КЗ разомкнут
 
   /* USER CODE END MX_GPIO_Init_1 */
 
@@ -1199,7 +1700,7 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, RST_Pin | NSS_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOA, RST_Pin|NSS_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_RESET);
@@ -1210,18 +1711,12 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(T_NRST_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : DIO0_Pin */
-  GPIO_InitStruct.Pin = DIO0_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(DIO0_GPIO_Port, &GPIO_InitStruct);
-
   /*Configure GPIO pins : RST_Pin NSS_Pin */
-  GPIO_InitStruct.Pin = RST_Pin | NSS_Pin;
+  GPIO_InitStruct.Pin = RST_Pin|NSS_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /*Configure GPIO pin : LD3_Pin */
   GPIO_InitStruct.Pin = LD3_Pin;
@@ -1230,9 +1725,11 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(LD3_GPIO_Port, &GPIO_InitStruct);
 
-  /* EXTI interrupt init*/
-  HAL_NVIC_SetPriority(EXTI0_1_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(EXTI0_1_IRQn);
+  /*Configure GPIO pin : DIO0_Pin */
+  GPIO_InitStruct.Pin = DIO0_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(DIO0_GPIO_Port, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -1244,16 +1741,15 @@ static void MX_GPIO_Init(void)
 /* USER CODE END 4 */
 
 /**
- * @brief  This function is executed in case of error occurrence.
- * @retval None
- */
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
-  char *err_msg = "Undefined error with peripherals! \r\n";
-  HAL_UART_Transmit(&huart2, (uint8_t *)err_msg, strlen(err_msg), 100);
+  DEBUG_PRINTF("Error was occured");
   while (1)
   {
   }
@@ -1261,12 +1757,12 @@ void Error_Handler(void)
 }
 #ifdef USE_FULL_ASSERT
 /**
- * @brief  Reports the name of the source file and the source line number
- *         where the assert_param error has occurred.
- * @param  file: pointer to the source file name
- * @param  line: assert_param error line source number
- * @retval None
- */
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
 void assert_failed(uint8_t *file, uint32_t line)
 {
   /* USER CODE BEGIN 6 */
